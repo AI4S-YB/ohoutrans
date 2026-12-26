@@ -47,7 +47,7 @@ if args.super_reads {
         let mut counter19 = populate_from_kmers(&dump_bytes(&counts19, k19, 1), k19, !ss.is_none())?.0;
         prune_some_kmers(&mut counter19, args.min_kmer_count.max(1), 1.0, false, 0.005);
         let mut buf = Vec::new();
-        trinity_inchworm::irke::compute_sequence_assemblies(
+        ohoutrans_inchworm::irke::compute_sequence_assemblies(
             &mut counter19, &IrkeParams::default(),
             &AssemblyParams { min_assembly_length: k19, ..Default::default() },
             &Monitor::new(0), true, &mut buf)?;

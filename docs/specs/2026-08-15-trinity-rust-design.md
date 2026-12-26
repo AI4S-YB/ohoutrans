@@ -50,11 +50,11 @@ Trinity 是 RNA-seq de novo 转录组组装的标准工具，由三阶段流水�
 ```
 trinity-rust/  (Cargo workspace)
 ├── crates/
-│   ├── trinity-common    # 共享基础：2bit k-mer 编码、revcomp、熵、FASTA/FASTQ IO
-│   ├── trinity-kmer      # jellyfish 替代：并行 k-mer 计数 + dump + DigiNorm
-│   ├── trinity-inchworm  # IRKE 移植 + FastaToDeBruijn
-│   ├── trinity-chrysalis # 6 子阶段
-│   ├── trinity-butterfly # TransAssembly_allProbPaths 移植
+│   ├── ohoutrans-common    # 共享基础：2bit k-mer 编码、revcomp、熵、FASTA/FASTQ IO
+│   ├── ohoutrans-kmer      # jellyfish 替代：并行 k-mer 计数 + dump + DigiNorm
+│   ├── ohoutrans-inchworm  # IRKE 移植 + FastaToDeBruijn
+│   ├── ohoutrans-chrysalis # 6 子阶段
+│   ├── ohoutrans-butterfly # TransAssembly_allProbPaths 移植
 │   └── trinity-cli       # `trinity` 主控（替代 Perl 脚本）
 ├── xtask/                # 交叉验证/评估工具（xcheck、gen-fixtures、eval）
 ├── fixtures/             # 黄金向量与小型测试数据
@@ -68,11 +68,11 @@ trinity-rust/  (Cargo workspace)
 | # | 阶段 | 原版实现 | Rust 实现 | 关键输出（格式兼容） |
 |---|---|---|---|---|
 | 0 | 预处理（FQ→FA、SS 规整、PE 合并） | Perl prep_seqs | trinity-cli | `both.fa` / `single.fa` |
-| 0.5 | DigiNorm 归一化 | jellyfish + Perl + seqtk | trinity-kmer | `*.normalized.fa` |
-| 1 | k-mer 计数 | jellyfish count/dump | trinity-kmer | `jellyfish.kmers.K.fa`（header=计数） |
-| 2 | Inchworm 组装 | inchworm 二进制 | trinity-inchworm | `inchworm.kmers.fa`（`>aN;cov` header） |
-| 3 | Chrysalis | 6 C++ 二进制 + sort + Perl 分区 | trinity-chrysalis | `Cbin*/c*.graph.out` + `.graph.reads` |
-| 4 | Butterfly | ParaFly + Java jar | trinity-butterfly（组件线程池） | `*.allProbPaths.fasta` |
+| 0.5 | DigiNorm 归一化 | jellyfish + Perl + seqtk | ohoutrans-kmer | `*.normalized.fa` |
+| 1 | k-mer 计数 | jellyfish count/dump | ohoutrans-kmer | `jellyfish.kmers.K.fa`（header=计数） |
+| 2 | Inchworm 组装 | inchworm 二进制 | ohoutrans-inchworm | `inchworm.kmers.fa`（`>aN;cov` header） |
+| 3 | Chrysalis | 6 C++ 二进制 + sort + Perl 分区 | ohoutrans-chrysalis | `Cbin*/c*.graph.out` + `.graph.reads` |
+| 4 | Butterfly | ParaFly + Java jar | ohoutrans-butterfly（组件线程池） | `*.allProbPaths.fasta` |
 | 5 | 汇总 | print_butterfly_assemblies.pl | trinity-cli | `Trinity.fasta` + `.gene_trans_map` |
 
 ### 4.3 关键技术决策
@@ -88,18 +88,18 @@ trinity-rust/  (Cargo workspace)
 
 **镜像原则**：每个 Rust 模块/函数对应原版文件/方法，注释标注原版行号（如 `// IRKE.cpp:933 inchworm_step`）。
 
-### 5.1 trinity-common（~1.5k 行）
+### 5.1 ohoutrans-common（~1.5k 行）
 - `kmer.rs`：`KmerId = u64`；编码 **G=0, A=1, T=2, C=3**（互补 = 按位取反）；`revcomp_val`（`~kmer` + 2-bit 组反转）；`canonical = max(k, rc(k))`；香农熵（log2）。直译 `Inchworm/src/sequenceUtil.cpp`。
 - `fasta.rs`：流式 reader（并行分块）；writer（60/80 列折行，对齐 `add_fasta_seq_line_breaks`）。
 - `fastq.rs`：FASTQ/gz 读取。
 - 单测：用原版行为黄金向量断言。
 
-### 5.2 trinity-kmer（~2k 行）
+### 5.2 ohoutrans-kmer（~2k 行）
 - `counter.rs`：分片开放寻址哈希表（u64 kmer + u32 count ≈ 12B/kmer；按 kmer 哈希分 N 片、片级独立锁）；rayon 按片并行；canonical 模式入口规范化（镜像 `jellyfish --canonical`）；内存护栏复刻原版 `(jellyfish_ram − file_size)/7` 估算逻辑，超限清晰报错。
 - `dump.rs`：jellyfish dump 兼容输出（`>count\nkmer` FASTA，`-L` 下限过滤）。
 - `diginorm.rs`：每 read 覆盖统计（均值/中位数/标准差）→ nbkc 选择规则：`med_cov ≥ min_kmer_cov(=2)`、`mean_cov > 0`、`CV ≤ max_CV`，接受概率 `max_cov/med_cov`（默认 max_cov=50）。注：概率接受用 Rust rand（原版 Perl `srand(12345)` 无法逐值复刻，属协议允许的固有不确定性；保留统计等价）。
 
-### 5.3 trinity-inchworm（~3k 行）
+### 5.3 ohoutrans-inchworm（~3k 行）
 - `kmer_counter.rs`：惰性删除（count 置 0）；`prune_some_kmers`（min_count / min_entropy / 错误 kmer 比率 0.005）；DS 模式所有入口 canonical 化。
 - `irke.rs`：种子列表（count 降序；PARALLEL 模式哈希迭代序）；`compute_sequence_assemblies`：rayon 并行 + 每线程私有缓冲 + `generateHash` 去重（镜像 PARALLEL_IWORM 两阶段种子策略）。
 - `greedy.rs`：`inchworm_step` 候选位运算生成（前向 `(seed << (33−K)·2) >> (32−K)·2 | i`；后向 `(i << (K·2−2)) | (seed >> 2)`；候选序 G,A,T,C）；平局递归加深（MAX_RECURSION 1 → 硬上限 50）→ 随机打破（**固定种子 RNG，保证单线程完全可复现**）。
@@ -107,7 +107,7 @@ trinity-rust/  (Cargo workspace)
 - bins：`inchworm`、`FastaToDeBruijn`（名字对齐原版）。
 - 关键参数默认值：K=25、MIN_SEED_ENTROPY=1.5、MIN_SEED_COVERAGE=2、MIN_ASSEMBLY_COVERAGE=2、`exceeds_min_connectivity` 的 `<1e5` 短路原样保留。
 
-### 5.4 trinity-chrysalis（~4k 行，6 子命令）
+### 5.4 ohoutrans-chrysalis（~4k 行，6 子命令）
 ```
 bin 子命令: graph-from-fasta | bubble-up-clustering |
             create-iworm-fasta-bundle | reads-to-transcripts | quantify-graph
@@ -122,7 +122,7 @@ bin 子命令: graph-from-fasta | bubble-up-clustering |
 - `quantify.rs`：QuantifyGraph 移植——read 25-mer（K+1）排序数组二分命中收集（含反向命中坐标换算）；graph 第 3 列改写为跨边 read 计数；输出 `graph.reads`（`name\tpos1\tnode1\tpos2\tnode2\tseq\t+|-`）。
 - 分区器：Cbin 目录（每 1000 组件）、reads 分发、`component_base_listing.txt`。
 
-### 5.5 trinity-butterfly（~8k 行，最难）
+### 5.5 ohoutrans-butterfly（~8k 行，最难）
 
 上帝类按方法组拆分：
 ```
@@ -217,11 +217,11 @@ xcheck inchworm | chrysalis | butterfly
 
 | 阶段 | 内容 | 验证门 |
 |---|---|---|
-| P0 | workspace 脚手架 + trinity-common + 编译原版 Trinity | 黄金向量单测全绿；原版二进制可用 |
-| P1 | trinity-kmer（计数/dump/DigiNorm） | dump 可喂原版 inchworm；DigiNorm 保留率与原版同数量级（±2%） |
-| P2 | trinity-inchworm | 同输入 contig 多重集高一致（单线程模式）；输出可喂原版 Chrysalis 跑通 |
-| P3 | trinity-chrysalis（6 子阶段） | 每子阶段输出 vs 原版逐个比对通过 |
-| P4 | trinity-butterfly（按依赖链分层） | c1.graph 检查点全过 → sample_data 全组件通过 |
+| P0 | workspace 脚手架 + ohoutrans-common + 编译原版 Trinity | 黄金向量单测全绿；原版二进制可用 |
+| P1 | ohoutrans-kmer（计数/dump/DigiNorm） | dump 可喂原版 inchworm；DigiNorm 保留率与原版同数量级（±2%） |
+| P2 | ohoutrans-inchworm | 同输入 contig 多重集高一致（单线程模式）；输出可喂原版 Chrysalis 跑通 |
+| P3 | ohoutrans-chrysalis（6 子阶段） | 每子阶段输出 vs 原版逐个比对通过 |
+| P4 | ohoutrans-butterfly（按依赖链分层） | c1.graph 检查点全过 → sample_data 全组件通过 |
 | P5 | trinity-cli + 端到端 + 断点续跑 + 性能 + 文档 | 三层验证全绿；基准入档 |
 
 工作量重心：P4 ≈ 40%，P3 ≈ 25%。
@@ -238,7 +238,7 @@ xcheck inchworm | chrysalis | butterfly
 
 ## 13. 文档
 
-`README.md`（用法）、`docs/porting-map.md`（Rust↔原版模块/函数/行号映射表，持续维护）、`docs/setup.md`（含原版编译步骤）、`docs/benchmarks.md`。
+`README.md`（用法）、`docs/implementation-map.md`（Rust↔原版模块/函数/行号映射表，持续维护）、`docs/setup.md`（含原版编译步骤）、`docs/benchmarks.md`。
 
 ## 附录 A：原版关键事实速查（复刻必须遵守的常量）
 
@@ -259,13 +259,13 @@ xcheck inchworm | chrysalis | butterfly
 
 | 阶段 | 内容 | 验证等级 |
 |---|---|---|
-| P0 | workspace 脚手架 + trinity-common + 原版 oracle 编译 | 黄金向量单测全绿 |
-| P1 | trinity-kmer（jellyfish 计数/dump/DigiNorm） | dump/coverage-stats/diginorm 端到端**逐字节**一致（xcheck-kmer 3/3） |
-| P2 | trinity-inchworm | 同种子序重放（--monitor 2 抓取）三组 stdout **BYTE-MATCH**；PARALLEL/--reads 多重集对拍 4/4 |
-| P3 | trinity-chrysalis 六子阶段 | 全链对拍：bundle/partition 逐字节、GFF/RTT/F2DB 多重集、quantify 刀口边白名单（7/7） |
-| P4 | trinity-butterfly | 组件级 c0/c1/c2 × em/noem 对拍发布版 jar：3 PASS + 3 PASS-WARN（黄金序列全覆盖，仅多 1 条保守方向差异） |
+| P0 | workspace 脚手架 + ohoutrans-common + 原版 oracle 编译 | 黄金向量单测全绿 |
+| P1 | ohoutrans-kmer（jellyfish 计数/dump/DigiNorm） | dump/coverage-stats/diginorm 端到端**逐字节**一致（xcheck-kmer 3/3） |
+| P2 | ohoutrans-inchworm | 同种子序重放（--monitor 2 抓取）三组 stdout **BYTE-MATCH**；PARALLEL/--reads 多重集对拍 4/4 |
+| P3 | ohoutrans-chrysalis 六子阶段 | 全链对拍：bundle/partition 逐字节、GFF/RTT/F2DB 多重集、quantify 刀口边白名单（7/7） |
+| P4 | ohoutrans-butterfly | 组件级 c0/c1/c2 × em/noem 对拍发布版 jar：3 PASS + 3 PASS-WARN（黄金序列全覆盖，仅多 1 条保守方向差异） |
 | P5 | trinity-cli 主控 + 端到端 + 断点续跑 | 三层验证全绿；xcheck-trinity 双向覆盖率 57.4%/70.7%（阈值 50%）PASS；断点续跑演示入档 benchmarks.md |
 
 - **已知差异带**（均为 tie-break/迭代序类，非移植缺口）：inchworm 并行种子平局序（原版固有竞态）；QuantifyGraph 刀口边 strncpy 越界读堆尾巴（真 UB，本库取 NUL 补位确定语义）；Butterfly c2 裸边播种迭代序（JUNG HashSet 后继序）→ 各多 1 条保守方向短异构体；全管线 header 内图节点编号随并行布局浮动（序列多重集稳定）。
 - **backlog**：分片开放寻址 / 零拷贝流式 / diginorm 管道化等性能项已按 T4 实测裁定暂缓，依据与 revisit 触发条件见 `docs/backlog.md`。
-- 验证资产与逐函数行号映射见 `docs/porting-map.md`；基准见 `docs/benchmarks.md`；端到端判定校准见 `docs/xcheck-trinity-report.md`。
+- 验证资产与逐函数行号映射见 `docs/implementation-map.md`；基准见 `docs/benchmarks.md`；端到端判定校准见 `docs/xcheck-upstream-report.md`。

@@ -1,6 +1,6 @@
 # 基准记录
 
-## 2026-08-16 · trinity-kmer count vs jellyfish count+dump（首条）
+## 2026-08-16 · ohoutrans-kmer count vs jellyfish count+dump（首条）
 
 - **数据**: sample_data/test_Trinity_Assembly PE reads（reads.left/right + reads2.left/right 合并，
   按 DigiNorm both.fa = cat left right 的真实用法），取前 400k 行 = **100,000 条 reads**，
@@ -14,7 +14,7 @@
 | jellyfish count -s 100M -t 4 | 0.84 s（0.82/0.85/0.84） | 626 MB |
 | jellyfish dump -L 1 | 0.11 s | 3 MB |
 | **jellyfish count+dump 合计** | **~0.95 s** | **~626 MB** |
-| Rust trinity-kmer count（含 dump 输出，单进程） | **0.30 s**（0.31/0.30/0.29） | **86 MB** |
+| Rust ohoutrans-kmer count（含 dump 输出，单进程） | **0.30 s**（0.31/0.30/0.29） | **86 MB** |
 
 注：spec 命令原样 `-s 2G` 时 jellyfish 为 8.82 s / 8.7 GB RSS——大头是 2G 槽位哈希预分配
 （518k k-mer 用不到），对本文数据无代表性，故公平对比取尺寸合适的 `-s 100M`。
@@ -38,12 +38,12 @@
 
 **P5 正式工作项**（据此立项）：
 1. 分片开放寻址表（按 kmer 哈希分片，内存 = 1× 表、与线程数无关）——spec §5.2 原设计
-2. trinity-common 按记录块边界的零拷贝迭代器（替代整文件读入 + Vec<Vec<u8>> 拷贝）
+2. ohoutrans-common 按记录块边界的零拷贝迭代器（替代整文件读入 + Vec<Vec<u8>> 拷贝）
 3. diginorm 各阶段管道化（raw/fa/both/stats 行/排序副本多份并存 → 流式）
 4. --JM/--max_memory 护栏接线（estimate_hash_size 目前无生产调用方）
 5. 多文件逗号列表 / --left_list（ReadsInput 单路径 → 列表）
 
-## 2026-08-16 · trinity-inchworm vs 原版 inchworm（P2 门）
+## 2026-08-16 · ohoutrans-inchworm vs 原版 inchworm（P2 门）
 
 - **数据**: sample_data/test_Trinity_Assembly `reads.left.fq.gz` 全量 fq→fa（3.4 MB）→
   jellyfish `-m 25 --canonical -s 100M` dump = **288,470 kmers**（8.4 MB dump 文件）。
@@ -73,14 +73,14 @@
 - **结论**: 主线参数形态下 Rust inchworm 单线程与 6 线程 PARALLEL 均约 2× 于原版、
   峰值内存单线程低 14%（并行持平），正确性由重放逐字节 + 多重集平局带双锚定。
 
-## 2026-08-17 · trinity-chrysalis 全链路 vs 原版六程序串联（P3 门）
+## 2026-08-17 · ohoutrans-chrysalis 全链路 vs 原版六程序串联（P3 门）
 
 - **数据**: fixtures/p3 链（sample_data 真实数据）：`gff.iworm.fa`（219 contig，
   原版 inchworm 产物过滤所得）+ `gff.reads.fa`（61,150 reads）→ 55 组件 / Cbin0。
 - **双方管线**: 原版 = GraphFromFasta → `sort -k9,9gr` → BubbleUpClustering →
   CreateIwormFastaBundle → ReadsToTranscripts → `LC_ALL=C sort` → FastaToDeBruijn
   → partition perl → QuantifyGraph ×55（shell 串联，`/usr/bin/time -v` 计全程）；
-  Rust = `trinity-chrysalis chrysalis-all -t N` 单进程全链（内含排序与逐组件 quantify）。
+  Rust = `ohoutrans-chrysalis chrysalis-all -t N` 单进程全链（内含排序与逐组件 quantify）。
   参数同 Trinity:2180 实参形态。二进制均为 release 构建；每配置 3 次独立复测。
 
 | 配置 | 原版 wall ×3 | 原版 RSS 峰 | Rust wall ×3 | Rust RSS 峰 |
@@ -104,7 +104,7 @@
   （GFF + ReadsToTranscripts）占优（~2.1× 于我们）——我们的 ReadsToTranscripts
   多线程未生效是唯一短板，已记 P4 优化项；正确性由七重对拍锚定。
 
-## 2026-08-18 · trinity-butterfly vs 发布版 Butterfly.jar（P4 门）
+## 2026-08-18 · ohoutrans-butterfly vs 发布版 Butterfly.jar（P4 门）
 
 - **数据**: fixtures/p3/quantify 的 c0/c1/c2（orig.graph.out + orig.reads.out，
   原版 Chrysalis 真实产物；reads 条数 N = 4342 / 9773 / 7669）。
@@ -141,7 +141,7 @@
 | `--CPU 8`（inchworm 6T PARALLEL） | **17.4 s** | **868 MB**（0.40× max_memory） | 92 transcripts |
 | `--CPU 1` | ~35 s | <868 MB | 91 transcripts（inchworm 种子平局序差异, 原版固有） |
 
-- **确定性**: `--CPU 1` vs `--CPU 8 --inchworm_cpu 1` 最终 `*.Trinity.fasta`
+- **确定性**: `--CPU 1` vs `--CPU 8 --inchworm_cpu 1` 最终 `*.ohoutrans.fasta`
   **逐字节一致**——GFF Phase1 / RTT 查询 / quantify 组件池的显式 -t 池
   均与线程数无关。
 - **RTT 查询并行**（单元基准, 2000 reads × 300nt × 4 bundles）: -t1 3.50 s →
@@ -174,7 +174,7 @@
    ---- Trinity (rust) checkpoint found, skipping: .../.iworm.25.asm.ok
    ---- Trinity (rust) checkpoint found, skipping: .../iworm_renamed.25.asm.ok
    ```
-   → `RESUME_WALL=5.71 s`；最终 `*.Trinity.fasta` **序列多重集与首跑完全相等**
+   → `RESUME_WALL=5.71 s`；最终 `*.ohoutrans.fasta` **序列多重集与首跑完全相等**
    （header 内图节点编号为并行编号差异，属已知带）。
 3. **什么都不删再跑**——5 个 checkpoint 全部跳过，只剩 harvest 汇总 →
    `NOSKIP_NEEDED_WALL=0.14 s`。

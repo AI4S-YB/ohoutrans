@@ -1,8 +1,8 @@
 # P0 基础工程 — Trinity Rust 复刻实施计划
 
-**Goal:** 搭建 Cargo workspace 脚手架（6 crates + xtask）、实现 `trinity-common`（2-bit k-mer 编码/revcomp/熵 + FASTA/FASTQ IO）、编译原版 Trinity 供交叉验证，并通过黄金向量测试证明 Rust 与原版 C++ 行为位级一致。
+**Goal:** 搭建 Cargo workspace 脚手架（6 crates + xtask）、实现 `ohoutrans-common`（2-bit k-mer 编码/revcomp/熵 + FASTA/FASTQ IO）、编译原版 Trinity 供交叉验证，并通过黄金向量测试证明 Rust 与原版 C++ 行为位级一致。
 
-**Architecture:** 镜像式 Cargo workspace。本计划只覆盖 spec（`docs/specs/2026-08-15-trinity-rust-design.md`）的 P0 阶段；P1（trinity-kmer）在 P0 验证门通过后另写计划。trinity-common 的每个函数直译原版 `Inchworm/src/sequenceUtil.cpp`，注释标注原版行号。
+**Architecture:** 镜像式 Cargo workspace。本计划只覆盖 spec（`docs/specs/2026-08-15-trinity-rust-design.md`）的 P0 阶段；P1（ohoutrans-kmer）在 P0 验证门通过后另写计划。ohoutrans-common 的每个函数直译原版 `Inchworm/src/sequenceUtil.cpp`，注释标注原版行号。
 
 **Tech Stack:** Rust (edition 2021, stable)、thiserror、flate2（rust backend = miniz_oxide，纯 Rust）、原版 Trinity v2.15.2（g++ 编译，仅供交叉验证）。
 
@@ -23,7 +23,7 @@ trinity-rust/
 ├── Cargo.toml                     # workspace 定义
 ├── .cargo/config.toml             # cargo xtask 别名
 ├── crates/
-│   ├── trinity-common/            # ★ 本计划实现
+│   ├── ohoutrans-common/            # ★ 本计划实现
 │   │   ├── Cargo.toml
 │   │   ├── src/lib.rs
 │   │   ├── src/error.rs           # CommonError
@@ -32,10 +32,10 @@ trinity-rust/
 │   │   ├── src/fastq.rs           # FastqRecord/FastqReader
 │   │   └── src/io_util.rs         # gzip 魔数嗅探
 │   │   └── tests/kmer_golden.rs   # 原版 C++ 黄金向量测试
-│   ├── trinity-kmer/              # 空 crate（P1 填充）
-│   ├── trinity-inchworm/          # 空 crate（P2 填充）
-│   ├── trinity-chrysalis/         # 空 crate（P3 填充）
-│   ├── trinity-butterfly/         # 空 crate（P4 填充）
+│   ├── ohoutrans-kmer/              # 空 crate（P1 填充）
+│   ├── ohoutrans-inchworm/          # 空 crate（P2 填充）
+│   ├── ohoutrans-chrysalis/         # 空 crate（P3 填充）
+│   ├── ohoutrans-butterfly/         # 空 crate（P4 填充）
 │   └── trinity-cli/               # 空 crate（P5 填充）
 ├── xtask/
 │   ├── Cargo.toml
@@ -126,7 +126,7 @@ git add docs/setup.md && git commit -m "docs: 原版 Trinity 构建记录（交�
 
 **Files:**
 - Create: `Cargo.toml`、`.cargo/config.toml`
-- Create: `crates/{trinity-common,trinity-kmer,trinity-inchworm,trinity-chrysalis,trinity-butterfly,trinity-cli}/{Cargo.toml,src/lib.rs}`
+- Create: `crates/{ohoutrans-common,ohoutrans-kmer,ohoutrans-inchworm,ohoutrans-chrysalis,ohoutrans-butterfly,trinity-cli}/{Cargo.toml,src/lib.rs}`
 - Create: `xtask/Cargo.toml`、`xtask/src/main.rs`
 
 - [x] **Step 1: 创建 workspace 根 Cargo.toml**
@@ -136,11 +136,11 @@ git add docs/setup.md && git commit -m "docs: 原版 Trinity 构建记录（交�
 [workspace]
 resolver = "2"
 members = [
-    "crates/trinity-common",
-    "crates/trinity-kmer",
-    "crates/trinity-inchworm",
-    "crates/trinity-chrysalis",
-    "crates/trinity-butterfly",
+    "crates/ohoutrans-common",
+    "crates/ohoutrans-kmer",
+    "crates/ohoutrans-inchworm",
+    "crates/ohoutrans-chrysalis",
+    "crates/ohoutrans-butterfly",
     "crates/trinity-cli",
     "xtask",
 ]
@@ -156,12 +156,12 @@ flate2 = "1"
 
 - [x] **Step 2: 创建 6 个 crate**
 
-对每个 crate（以 trinity-common 为例，其余 5 个把 name 换成对应名字、dependencies 段为空）：
+对每个 crate（以 ohoutrans-common 为例，其余 5 个把 name 换成对应名字、dependencies 段为空）：
 
-`crates/trinity-common/Cargo.toml`：
+`crates/ohoutrans-common/Cargo.toml`：
 ```toml
 [package]
-name = "trinity-common"
+name = "ohoutrans-common"
 version.workspace = true
 edition.workspace = true
 
@@ -170,22 +170,22 @@ thiserror = { workspace = true }
 flate2 = { workspace = true }
 ```
 
-其余 5 个（trinity-kmer / trinity-inchworm / trinity-chrysalis / trinity-butterfly / trinity-cli）的 Cargo.toml：
+其余 5 个（ohoutrans-kmer / ohoutrans-inchworm / ohoutrans-chrysalis / ohoutrans-butterfly / trinity-cli）的 Cargo.toml：
 ```toml
 [package]
-name = "trinity-kmer"        # 换成对应名字
+name = "ohoutrans-kmer"        # 换成对应名字
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
 ```
 
-每个 crate 的 `src/lib.rs`（trinity-common 除外，它在 Task 3 重写）：
+每个 crate 的 `src/lib.rs`（ohoutrans-common 除外，它在 Task 3 重写）：
 ```rust
 //! P0 占位 — 将在后续阶段填充（见 docs/specs/2026-08-15-trinity-rust-design.md §5）。
 ```
 
-trinity-common 的 `src/lib.rs` 初始为：
+ohoutrans-common 的 `src/lib.rs` 初始为：
 ```rust
 //! 共享基础库: 2bit k-mer 编码、FASTA/FASTQ IO — 直译原版 Inchworm/src/sequenceUtil.cpp 等。
 
@@ -243,7 +243,7 @@ xtask = "run -p xtask --"
 cargo build --workspace 2>&1 | tail -3
 cargo test --workspace 2>&1 | tail -5
 ```
-Expected: `Finished`；测试 `0 failed`（只有 trinity-common 的 scaffold_smoke）。
+Expected: `Finished`；测试 `0 failed`（只有 ohoutrans-common 的 scaffold_smoke）。
 
 - [x] **Step 6: Commit**
 
@@ -257,15 +257,15 @@ git commit -m "chore: Cargo workspace 脚手架（6 crates + xtask）"
 ### Task 3: kmer 编码与解码
 
 **Files:**
-- Modify: `crates/trinity-common/src/lib.rs`（改为模块声明）
-- Create: `crates/trinity-common/src/error.rs`
-- Create: `crates/trinity-common/src/kmer.rs`
+- Modify: `crates/ohoutrans-common/src/lib.rs`（改为模块声明）
+- Create: `crates/ohoutrans-common/src/error.rs`
+- Create: `crates/ohoutrans-common/src/kmer.rs`
 
 - [x] **Step 1: 创建 error.rs**
 
-`crates/trinity-common/src/error.rs`：
+`crates/ohoutrans-common/src/error.rs`：
 ```rust
-//! trinity-common 统一错误类型。消息格式贴近原版（"error, ..." 前缀风格）。
+//! ohoutrans-common 统一错误类型。消息格式贴近原版（"error, ..." 前缀风格）。
 
 use thiserror::Error;
 
@@ -290,7 +290,7 @@ pub enum CommonError {
 }
 ```
 
-`crates/trinity-common/src/lib.rs` 全量替换为：
+`crates/ohoutrans-common/src/lib.rs` 全量替换为：
 ```rust
 //! 共享基础库: 2bit k-mer 编码、FASTA/FASTQ IO — 直译原版 Inchworm/src/sequenceUtil.cpp 等。
 
@@ -300,7 +300,7 @@ pub mod kmer;
 
 - [x] **Step 2: 写失败测试**
 
-`crates/trinity-common/src/kmer.rs`（实现暂写 `unimplemented!()`，测试先行）：
+`crates/ohoutrans-common/src/kmer.rs`（实现暂写 `unimplemented!()`，测试先行）：
 
 ```rust
 //! 2-bit k-mer 编码与操作 — 直译 Inchworm/src/sequenceUtil.cpp
@@ -396,7 +396,7 @@ mod tests {
 - [x] **Step 3: 运行测试确认失败**
 
 ```bash
-cargo test -p trinity-common 2>&1 | tail -8
+cargo test -p ohoutrans-common 2>&1 | tail -8
 ```
 Expected: `single_base_encoding` PASS；`kmer_to_intval_*` 与 `decode_hand_vectors` FAIL（panic: unimplemented）。
 
@@ -435,14 +435,14 @@ pub fn decode_kmer_from_intval(intval: KmerId, kmer_length: usize) -> Vec<u8> {
 - [x] **Step 5: 运行测试确认通过**
 
 ```bash
-cargo test -p trinity-common 2>&1 | tail -4
+cargo test -p ohoutrans-common 2>&1 | tail -4
 ```
 Expected: 全部 PASS。
 
 - [x] **Step 6: Commit**
 
 ```bash
-git add crates/trinity-common
+git add crates/ohoutrans-common
 git commit -m "feat(common): CommonError 与 kmer 2bit 编码/解码（直译 sequenceUtil.cpp:258,298）"
 ```
 
@@ -451,7 +451,7 @@ git commit -m "feat(common): CommonError 与 kmer 2bit 编码/解码（直译 se
 ### Task 4: revcomp 与 canonical
 
 **Files:**
-- Modify: `crates/trinity-common/src/kmer.rs`（追加函数与测试）
+- Modify: `crates/ohoutrans-common/src/kmer.rs`（追加函数与测试）
 
 - [x] **Step 1: 写失败测试（追加到 tests 模块内）**
 
@@ -491,7 +491,7 @@ git commit -m "feat(common): CommonError 与 kmer 2bit 编码/解码（直译 se
 - [x] **Step 2: 运行确认失败**
 
 ```bash
-cargo test -p trinity-common 2>&1 | tail -6
+cargo test -p ohoutrans-common 2>&1 | tail -6
 ```
 Expected: 编译失败（函数未定义）。**本任务测试先行但实现立即补上，编译失败即视为红灯。**
 
@@ -527,14 +527,14 @@ pub fn get_ds_kmer_val(kmer_val: KmerId, kmer_length: usize) -> KmerId {
 - [x] **Step 4: 运行确认通过**
 
 ```bash
-cargo test -p trinity-common 2>&1 | tail -4
+cargo test -p ohoutrans-common 2>&1 | tail -4
 ```
 Expected: 全部 PASS。
 
 - [x] **Step 5: Commit**
 
 ```bash
-git add crates/trinity-common
+git add crates/ohoutrans-common
 git commit -m "feat(common): revcomp/canonical（直译 sequenceUtil.cpp:181,376）"
 ```
 
@@ -543,7 +543,7 @@ git commit -m "feat(common): revcomp/canonical（直译 sequenceUtil.cpp:181,376
 ### Task 5: 熵计算
 
 **Files:**
-- Modify: `crates/trinity-common/src/kmer.rs`（追加函数与测试）
+- Modify: `crates/ohoutrans-common/src/kmer.rs`（追加函数与测试）
 
 - [x] **Step 1: 写失败测试（追加到 tests 模块内）**
 
@@ -565,7 +565,7 @@ git commit -m "feat(common): revcomp/canonical（直译 sequenceUtil.cpp:181,376
 - [x] **Step 2: 运行确认失败（编译错误：函数未定义）**
 
 ```bash
-cargo test -p trinity-common 2>&1 | tail -4
+cargo test -p ohoutrans-common 2>&1 | tail -4
 ```
 
 - [x] **Step 3: 写实现**
@@ -595,13 +595,13 @@ pub fn compute_entropy(mut kmer: KmerId, kmer_length: usize) -> f32 {
 - [x] **Step 4: 运行确认通过**
 
 ```bash
-cargo test -p trinity-common 2>&1 | tail -4
+cargo test -p ohoutrans-common 2>&1 | tail -4
 ```
 
 - [x] **Step 5: Commit**
 
 ```bash
-git add crates/trinity-common
+git add crates/ohoutrans-common
 git commit -m "feat(common): kmer 香农熵，f32 运算序镜像原版（sequenceUtil.cpp:316）"
 ```
 
@@ -610,12 +610,12 @@ git commit -m "feat(common): kmer 香农熵，f32 运算序镜像原版（sequen
 ### Task 6: FASTA 读取
 
 **Files:**
-- Modify: `crates/trinity-common/src/lib.rs`（追加模块声明）
-- Create: `crates/trinity-common/src/fasta.rs`
+- Modify: `crates/ohoutrans-common/src/lib.rs`（追加模块声明）
+- Create: `crates/ohoutrans-common/src/fasta.rs`
 
 - [x] **Step 1: 更新 lib.rs 并写失败测试**
 
-`crates/trinity-common/src/lib.rs` 全量替换为：
+`crates/ohoutrans-common/src/lib.rs` 全量替换为：
 ```rust
 //! 共享基础库: 2bit k-mer 编码、FASTA/FASTQ IO — 直译原版 Inchworm/src/sequenceUtil.cpp 等。
 
@@ -625,7 +625,7 @@ pub mod fasta;
 ```
 （error.rs 已在 Task 3 创建；fasta/fastq/io_util 模块在后续任务加入，此处先加 fasta。）
 
-`crates/trinity-common/src/fasta.rs`（先测试后实现，实现暂 `unimplemented!()`）：
+`crates/ohoutrans-common/src/fasta.rs`（先测试后实现，实现暂 `unimplemented!()`）：
 
 ```rust
 //! FASTA 读取 — 镜像 Inchworm/src/Fasta_reader.cpp + Fasta_entry.cpp
@@ -735,7 +735,7 @@ mod tests {
 - [x] **Step 2: 运行确认失败**
 
 ```bash
-cargo test -p trinity-common 2>&1 | tail -6
+cargo test -p ohoutrans-common 2>&1 | tail -6
 ```
 Expected: FASTA 测试 panic（unimplemented），kmer 测试仍绿。
 
@@ -801,13 +801,13 @@ impl<R: BufRead> FastaReader<R> {
 - [x] **Step 4: 运行确认通过**
 
 ```bash
-cargo test -p trinity-common 2>&1 | tail -4
+cargo test -p ohoutrans-common 2>&1 | tail -4
 ```
 
 - [x] **Step 5: Commit**
 
 ```bash
-git add crates/trinity-common
+git add crates/ohoutrans-common
 git commit -m "feat(common): FASTA 流式读取（镜像 Fasta_reader.cpp 行为：大写化/去空白/首 token accession）"
 ```
 
@@ -816,7 +816,7 @@ git commit -m "feat(common): FASTA 流式读取（镜像 Fasta_reader.cpp 行为
 ### Task 7: FASTA 写出（折行）
 
 **Files:**
-- Modify: `crates/trinity-common/src/fasta.rs`（追加函数与测试）
+- Modify: `crates/ohoutrans-common/src/fasta.rs`（追加函数与测试）
 
 - [x] **Step 1: 写失败测试（追加到 tests 模块内）**
 
@@ -846,7 +846,7 @@ git commit -m "feat(common): FASTA 流式读取（镜像 Fasta_reader.cpp 行为
 - [x] **Step 2: 运行确认失败（编译错误）**
 
 ```bash
-cargo test -p trinity-common 2>&1 | tail -4
+cargo test -p ohoutrans-common 2>&1 | tail -4
 ```
 
 - [x] **Step 3: 写实现（追加到 fasta.rs）**
@@ -878,13 +878,13 @@ pub fn format_fasta_record(header: &str, sequence: &[u8], interval: usize) -> St
 - [x] **Step 4: 运行确认通过**
 
 ```bash
-cargo test -p trinity-common 2>&1 | tail -4
+cargo test -p ohoutrans-common 2>&1 | tail -4
 ```
 
 - [x] **Step 5: Commit**
 
 ```bash
-git add crates/trinity-common
+git add crates/ohoutrans-common
 git commit -m "feat(common): FASTA 输出折行（镜像 IRKE.cpp:386）"
 ```
 
@@ -893,13 +893,13 @@ git commit -m "feat(common): FASTA 输出折行（镜像 IRKE.cpp:386）"
 ### Task 8: FASTQ 读取 + gzip 嗅探
 
 **Files:**
-- Modify: `crates/trinity-common/src/lib.rs`（追加 `pub mod fastq; pub mod io_util;`）
-- Create: `crates/trinity-common/src/fastq.rs`
-- Create: `crates/trinity-common/src/io_util.rs`
+- Modify: `crates/ohoutrans-common/src/lib.rs`（追加 `pub mod fastq; pub mod io_util;`）
+- Create: `crates/ohoutrans-common/src/fastq.rs`
+- Create: `crates/ohoutrans-common/src/io_util.rs`
 
 - [x] **Step 1: 写失败测试**
 
-`crates/trinity-common/src/fastq.rs`：
+`crates/ohoutrans-common/src/fastq.rs`：
 ```rust
 //! FASTQ 读取 — 严格 4 行记录（@/seq/+/qual）。
 //! 原版由 Perl 脚本转换，此为 Rust 版统一入口；校验比原版严格（报错带记录号与 header）。
@@ -988,7 +988,7 @@ mod tests {
 }
 ```
 
-`crates/trinity-common/src/io_util.rs`：
+`crates/ohoutrans-common/src/io_util.rs`：
 ```rust
 //! gzip 魔数嗅探读入 — 纯 Rust 解压（flate2/miniz_oxide）。
 
@@ -1019,7 +1019,7 @@ mod tests {
 
     #[test]
     fn plain_file_passthrough() {
-        let dir = std::env::temp_dir().join("trinity_common_ioutil_t1");
+        let dir = std::env::temp_dir().join("ohoutrans_common_ioutil_t1");
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("x.fa");
         std::fs::write(&p, b">a\nACGT\n").unwrap();
@@ -1034,7 +1034,7 @@ mod tests {
         use flate2::write::GzEncoder;
         use flate2::Compression;
         use std::io::Write;
-        let dir = std::env::temp_dir().join("trinity_common_ioutil_t2");
+        let dir = std::env::temp_dir().join("ohoutrans_common_ioutil_t2");
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("x.fq.gz");
         let mut enc = GzEncoder::new(File::create(&p).unwrap(), Compression::default());
@@ -1051,7 +1051,7 @@ mod tests {
 - [x] **Step 2: 运行确认失败**
 
 ```bash
-cargo test -p trinity-common 2>&1 | tail -6
+cargo test -p ohoutrans-common 2>&1 | tail -6
 ```
 Expected: io_util 测试通过（无需实现——io_util 一次写完）；fastq 测试 panic（unimplemented）。
 
@@ -1127,13 +1127,13 @@ impl<R: BufRead> FastqReader<R> {
 - [x] **Step 4: 运行确认通过**
 
 ```bash
-cargo test -p trinity-common 2>&1 | tail -4
+cargo test -p ohoutrans-common 2>&1 | tail -4
 ```
 
 - [x] **Step 5: Commit**
 
 ```bash
-git add crates/trinity-common
+git add crates/ohoutrans-common
 git commit -m "feat(common): FASTQ 严格读取与 gzip 魔数嗅探"
 ```
 
@@ -1145,7 +1145,7 @@ git commit -m "feat(common): FASTQ 严格读取与 gzip 魔数嗅探"
 - Create: `xtask/fixtures-src/dump_kmer_golden.cpp`
 - Create: `fixtures/kmer_golden_input.txt`（checked in）
 - Create: `fixtures/kmer_golden.tsv`（生成后 checked in）
-- Create: `crates/trinity-common/tests/kmer_golden.rs`
+- Create: `crates/ohoutrans-common/tests/kmer_golden.rs`
 
 - [x] **Step 1: 写黄金向量输入**
 
@@ -1233,11 +1233,11 @@ ACGT	114	114	114	2
 
 - [x] **Step 4: 写位级等价测试**
 
-`crates/trinity-common/tests/kmer_golden.rs`：
+`crates/ohoutrans-common/tests/kmer_golden.rs`：
 ```rust
 //! 黄金向量: 与原版 C++（sequenceUtil.cpp 直链 harness）位级一致。
 
-use trinity_common::kmer::{compute_entropy, decode_kmer_from_intval, get_ds_kmer_val, kmer_to_intval, revcomp_val};
+use ohoutrans_common::kmer::{compute_entropy, decode_kmer_from_intval, get_ds_kmer_val, kmer_to_intval, revcomp_val};
 
 #[test]
 fn kmer_ops_match_original_cpp_bit_for_bit() {
@@ -1275,14 +1275,14 @@ fn kmer_ops_match_original_cpp_bit_for_bit() {
 - [x] **Step 5: 运行确认通过**
 
 ```bash
-cargo test -p trinity-common --test kmer_golden 2>&1 | tail -4
+cargo test -p ohoutrans-common --test kmer_golden 2>&1 | tail -4
 ```
 Expected: PASS（1 个测试，26 行向量全对）。
 
 - [x] **Step 6: Commit**
 
 ```bash
-git add xtask/fixtures-src fixtures crates/trinity-common/tests
+git add xtask/fixtures-src fixtures crates/ohoutrans-common/tests
 git commit -m "test(common): 原版 C++ 直链黄金向量, kmer 运算位级等价验证"
 ```
 
@@ -1406,7 +1406,7 @@ cd /storage/home/senior007/test/trinity_rust/trinity-rust
 cargo build --workspace 2>&1 | tail -2          # Finished
 cargo test --workspace 2>&1 | tail -3           # 0 failed
 cargo xtask gen-fixtures && git status --short fixtures/   # 无变更（可重复生成）
-cargo test -p trinity-common --test kmer_golden 2>&1 | tail -3   # PASS
+cargo test -p ohoutrans-common --test kmer_golden 2>&1 | tail -3   # PASS
 ```
 Expected: 四项全部通过。spec §11 P0 验证门 = 「黄金向量单测全绿；原版二进制可用」达成。
 
@@ -1436,4 +1436,4 @@ git log --oneline
 3. `cargo xtask gen-fixtures` 确定性地重建黄金向量
 4. 原版 Trinity 二进制可用（inchworm smoke 已跑通）
 
-通过后进入 P1（trinity-kmer：并行计数 + dump + DigiNorm），届时另写 `docs/plans/<日期>-p1-kmer.md`。
+通过后进入 P1（ohoutrans-kmer：并行计数 + dump + DigiNorm），届时另写 `docs/plans/<日期>-p1-kmer.md`。

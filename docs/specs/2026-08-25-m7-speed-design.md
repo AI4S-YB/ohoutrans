@@ -39,7 +39,7 @@ RTT 已并行但仅 8 线程; dump 是 计数表→落盘→inchworm 读回 的�
 
 ### ① 阶段计时探针
 
-- `orchestrate.rs` + `trinity-chrysalis/src/pipeline.rs` 每个子阶段
+- `orchestrate.rs` + `ohoutrans-chrysalis/src/pipeline.rs` 每个子阶段
   `Instant` 计时; stdout 的 `-running X...` 行尾带耗时
 - 落盘 `outdir/.stage_timings`（追加行 `阶段名\t秒`）
 - xtask bench 结束打印 top-5 耗时段（从该文件读）

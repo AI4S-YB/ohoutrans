@@ -205,6 +205,75 @@ dependencies = [
 ]
 
 [[package]]
+name = "ohoutrans"
+version = "0.7.0"
+dependencies = [
+ "flate2",
+ "libc",
+ "libmimalloc-sys",
+ "mimalloc",
+ "ohoutrans-butterfly",
+ "ohoutrans-chrysalis",
+ "ohoutrans-common",
+ "ohoutrans-inchworm",
+ "ohoutrans-kmer",
+ "rayon",
+ "rustc-hash",
+]
+
+[[package]]
+name = "ohoutrans-butterfly"
+version = "0.7.0"
+dependencies = [
+ "mimalloc",
+ "ohoutrans-common",
+ "rayon",
+ "rustc-hash",
+ "thiserror",
+]
+
+[[package]]
+name = "ohoutrans-chrysalis"
+version = "0.7.0"
+dependencies = [
+ "mimalloc",
+ "ohoutrans-common",
+ "ohoutrans-inchworm",
+ "rayon",
+ "rustc-hash",
+]
+
+[[package]]
+name = "ohoutrans-common"
+version = "0.7.0"
+dependencies = [
+ "flate2",
+ "thiserror",
+]
+
+[[package]]
+name = "ohoutrans-inchworm"
+version = "0.7.0"
+dependencies = [
+ "dashmap",
+ "mimalloc",
+ "ohoutrans-common",
+ "ohoutrans-kmer",
+ "rayon",
+ "rustc-hash",
+]
+
+[[package]]
+name = "ohoutrans-kmer"
+version = "0.7.0"
+dependencies = [
+ "mimalloc",
+ "ohoutrans-common",
+ "rayon",
+ "rustc-hash",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -343,75 +412,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "trinity-butterfly"
-version = "0.7.0"
-dependencies = [
- "mimalloc",
- "rayon",
- "rustc-hash",
- "thiserror",
- "trinity-common",
-]
-
-[[package]]
-name = "trinity-chrysalis"
-version = "0.7.0"
-dependencies = [
- "mimalloc",
- "rayon",
- "rustc-hash",
- "trinity-common",
- "trinity-inchworm",
-]
-
-[[package]]
-name = "trinity-cli"
-version = "0.7.0"
-dependencies = [
- "flate2",
- "libc",
- "libmimalloc-sys",
- "mimalloc",
- "rayon",
- "rustc-hash",
- "trinity-butterfly",
- "trinity-chrysalis",
- "trinity-common",
- "trinity-inchworm",
- "trinity-kmer",
-]
-
-[[package]]
-name = "trinity-common"
-version = "0.7.0"
-dependencies = [
- "flate2",
- "thiserror",
-]
-
-[[package]]
-name = "trinity-inchworm"
-version = "0.7.0"
-dependencies = [
- "dashmap",
- "mimalloc",
- "rayon",
- "rustc-hash",
- "trinity-common",
- "trinity-kmer",
-]
-
-[[package]]
-name = "trinity-kmer"
-version = "0.7.0"
-dependencies = [
- "mimalloc",
- "rayon",
- "rustc-hash",
- "trinity-common",
-]
-
-[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -440,10 +440,10 @@ name = "xtask"
 version = "0.7.0"
 dependencies = [
  "flate2",
+ "ohoutrans-butterfly",
+ "ohoutrans-chrysalis",
+ "ohoutrans-common",
+ "ohoutrans-kmer",
  "rayon",
  "sha2",
- "trinity-butterfly",
- "trinity-chrysalis",
- "trinity-common",
- "trinity-kmer",
 ]

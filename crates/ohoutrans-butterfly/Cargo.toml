@@ -1,0 +1,13 @@
+[package]
+name = "ohoutrans-butterfly"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ohoutrans-common = { path = "../ohoutrans-common" }
+rustc-hash = { workspace = true }
+thiserror = { workspace = true }
+mimalloc = { workspace = true }
+
+[dev-dependencies]
+rayon = { workspace = true }

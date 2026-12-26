@@ -159,7 +159,7 @@
 
 - 对照最强基线 M3（R=8.3 P=84.5 F1=15.11 n=7898）: R +0.3pp、P -0.9pp（仍 >80%）、
   **F1 +0.4pp**、n +267; 亦超 classic baseline（14.96%）
-- 自引导流程: first_pass/（classic+PogFlow 全流程, 复用 run_trinity, checkpoint
+- 自引导流程: first_pass/（classic+PogFlow 全流程, 复用 run_ohoutrans, checkpoint
   `.model_first_pass.ok`）→ 7,877 条模型转录本 → 6816 基因组（minimap2 asm5
   self-alignment, identity≥80% 且覆盖≥50%）→ reads 招募（minimap2 -x sr,
   best hit = identity×qcov 最高）: 7,568,828/7,621,206 条 read 记录入组
@@ -458,7 +458,7 @@ dev1 上"reads 里存在但组装丢失的末端" ≈ 极少, 蛋白引导延长
    为 oracle 泄漏列, 仅切片分析用, 训练禁用**。
 3. **k-mer 覆盖度（v3）**: 边 (u→v) 的 25-mer = u24mer+v末碱基, 查 jellyfish
    计数表（mer_counts bin 已被收尾清理 → 回退 norm.fq 重数, 序列多重集恒等;
-   save/load_counts_bin 收编至 trinity-kmer 共用）。
+   save/load_counts_bin 收编至 ohoutrans-kmer 共用）。
 
 ### GBM 基线（HistGradientBoosting, dev1+dev2 训 / dev3 测 / holdout 终测）
 
@@ -880,7 +880,7 @@ absent 桶内部（关键反转——**k-mer 材料全在产出池, 缺的是组
 ## 真实数据泛化验证: dev1 死因结构成立（2026-08-27, probe_real 1-2, release_real）
 
 参照 = 真实数据 StringTie guided（real_stringtie.gtf + athal5 基因组提取,
-33,277 条, `extract_real_ref.py`）; 产出 = release_real.Trinity.fasta;
+33,277 条, `extract_real_ref.py`）; 产出 = release_real.ohoutrans.fasta;
 图索引 = numpy uint64 排序数组（27.5M unique k-mer, 2.7GB 图的内存适配,
 缓存 real_graph_kmers.npy）。
 
@@ -1149,7 +1149,7 @@ Oracle = 边分数直接用参照路径信息（参照滑窗相邻顶点对 = 68
 ## Butterfly 源码审计: 解图"重点应用"什么（2026-08-28, paths.rs + oracle+triplet）
 
 用户裁定背答案也失败后审计 classic 引擎的路径选择核心
-（crates/trinity-butterfly/src/paths.rs, get_all_probable_paths L731）:
+（crates/ohoutrans-butterfly/src/paths.rs, get_all_probable_paths L731）:
 
 1. **Read threading 路径绑定**（ReadHash: 顶点→PairPath→计数）——每条候选
    路径动态绑定"跟随它的 reads 集合", 延伸门卫 path_has_enough_read_support
@@ -1579,7 +1579,7 @@ P=80.3%（对照未过滤 14.0/10.7/34.4/81.4）——**全轴微负**。
 
 rnaSPAdes simp 段（configs/rna_mode.info + tip_clipper/erroneous_connection_
 remover/relative_coverage_remover.hpp 判定结构）移植到 chrysalis 图。新模块
-`trinity-chrysalis/src/graph_clean.rs`, 在 QuantifyGraph 之后逐组件清理
+`ohoutrans-chrysalis/src/graph_clean.rs`, 在 QuantifyGraph 之后逐组件清理
 graph.out（pack 内文本, 写库前）, 默认关 = 代码路径不动。
 
 - **映射**: count 列 = (frm 首碱基+to 的 24-mer) 25-mer 计数 = SPAdes 边覆盖;
@@ -1626,7 +1626,7 @@ graph.out（pack 内文本, 写库前）, 默认关 = 代码路径不动。
 SPAdes gap_closer.cpp（GapCloserPairedIndexFiller L28-178 / GapCloser L180-469）
 + configs/config.info gap_closer 段（minimal_intersection 10 / weight_threshold
 2.0 / max_dist_to_tip 5000）移植到 chrysalis 图。新模块
-`trinity-chrysalis/src/gap_close.rs`, 在 QuantifyGraph（与可选 graph_clean）
+`ohoutrans-chrysalis/src/gap_close.rs`, 在 QuantifyGraph（与可选 graph_clean）
 之后逐组件缝合 c*.graph.out（pack 内文本, 写库前）, 默认关 = 逐字节不变。
 **保守变体**: 不做局部重组装（python 原型已证伪多路径歧义）, 只做 tip 对
 tip 的 overlap 缝合 + PE 证据排序。
@@ -1649,7 +1649,7 @@ tip 的 overlap 缝合 + PE 证据排序。
 - **缝合表示决策**: 新增桥接边行（不改既有行 to/frm; 修正路径才改写锚点
   定义行 kmer 列）——butterfly 重建图后即见 a→…→b 普通路径, 两段 contig
   可连成一条转录本; 合并链序列会丢图内覆盖结构, 不采用。
-- **走线**: `--gap-close-spades` → TrinityArgs（单端警告置关 = SPAdes "no
+- **走线**: `--gap-close-spades` → OhoutransArgs（单端警告置关 = SPAdes "no
   paired-end libraries" 跳过语义; --recursive 警告不生效）→ ChrysalisParams
   → run_quantify_packed（清理之后, 与 SPAdes after_simplify 顺序一致）;
   统计行打印 + `gap_close` 行落 .stage_timings（并行 CPU 时间累计）。
@@ -1684,7 +1684,7 @@ tip 的 overlap 缝合 + PE 证据排序。
 复刻计划 B4 最后一项: rnaSPAdes PathExtend MultiExtender 核心规则的组件级
 复刻（spades-main `path_extenders.cpp:303-347` MultiExtender::AddCandidates +
 `rna_mode.info:155-197` path_cleaning default 档）。新模块
-`trinity-butterfly/src/rnaspades.rs`, 默认关 = classic 逐字节不变。
+`ohoutrans-butterfly/src/rnaspades.rs`, 默认关 = classic 逐字节不变。
 
 - **规则复刻**: 0 候选停; 1 候选延伸; **恰好 2 候选且构成简单 bulge →
   复制路径各走一支（产 2 个 isoform）**; 其他一切多歧义（2 候选非 bulge /
@@ -1760,7 +1760,7 @@ B1 钳位版（[29,32]）是复刻计划里唯一正收益机制, u64/2bit 位�
   旧缓存魔数硬拒绝（不双读——易失缓存重算即可; xtask export_candidates
   读旧 bin 会报 bad header, 重跑生成）。
 - **CLI 支持域 [15,63]**（--KMER_SIZE 与 --multi-k 列表/auto 钳制统一,
-  63 = 64-1 留一碱基余量）; 两独立 bin（inchworm/trinity-kmer）的 -K
+  63 = 64-1 留一碱基余量）; 两独立 bin（inchworm/ohoutrans-kmer）的 -K
   校验同步到 64。diginorm 无独立编码（共用 CountMap, 随动）; gtasm 的
   gt_support K2V 键随 KmerId 走（multi-k×gtasm 参数层未接线, 无 k>32
   隐性依赖——k≤64 的图均可正确编码）。
@@ -2223,7 +2223,7 @@ split_fasta_sequences 的逐记录 owned 拷贝 → split_fasta_ranges 借用视
 新增一条与核酸 P/R 互补的评估线: TransDecoder 5.7.1 翻译两组转录本
 （无同源提示, 默认单最优 ORF）, diamond 双向 blastp 算蛋白重合度,
 BUSCO 6.1.0 protein 模式（eudicots_odb10, n=2326）做非银标准锚点。
-对象: QM4 银标准 st_transcripts.fa（38,549 条）vs release_qm4_out.Trinity.fasta
+对象: QM4 银标准 st_transcripts.fa（38,549 条）vs release_qm4_out.ohoutrans.fasta
 （multi-k auto, R=43.9% 那版）。脚本固化在 test_data/work/eval/
 （eval_protein.py + protein_eval.sh 一键端到端）, 产物在
 test_data/work/protein_eval/。
@@ -2282,7 +2282,7 @@ TRM3 往返、TRM2 硬拒、129 越界）; dev1 真重组装 R=15.4%/P=79.6%/F1=
 
 U256 扩容的代价是计数键 16→32B（QM4 normalize 748→920s）。本轮压回并反超:
 
-- **RollingKey trait**（trinity-common）: u128（k≤64 紧凑键, 24B/槽）与 U256
+- **RollingKey trait**（ohoutrans-common）: u128（k≤64 紧凑键, 24B/槽）与 U256
   （全域 k≤128）双实现; counter/coverage_stats 的滚动枚举、计数、逐 read
   查表全部泛型化; diginorm 的计数表收进 CountTable 双分派（k≤64 走 u128,
   键不外泄管线）。**U256 手写 Hash**: hi==0 快路径只喂单 limb。
@@ -2633,7 +2633,7 @@ reorganize/分量 reads 判定（comp_reads.is_empty continue, paths.rs:1087）/
 责任。下一战役: ① 381 档 bp 化死因; ② 前期构图层（weld 聚类割裂——
 comp 9 型: 断口侧序列在别的组件; bundle 只覆盖 tx 一半的成因）。
 探针资产: batch_readpaths / batch_pogprobe / batch_iso_trace /
-iso_search_probe（crates/trinity-butterfly/examples/）。
+iso_search_probe（crates/ohoutrans-butterfly/examples/）。
 
 ## 前期构图层量化: 组件割裂三分（2026-09-03, outgraph_layer_split + 组件割裂度分析）
 
@@ -3176,7 +3176,7 @@ RC）→ 规则同原型 → iso 边贪心 + para cannot-link → 家族最长�
 12.5 CPU-min（rayon 按基因并行）。产物: `<name>.principal.fa` +
 `<name>.family_map` 侧车, 主产物/gene_trans_map 不动; 旗标关零副作用
 （代码早退 + 两次关旗标运行互异证明主产物差异为 inchworm 多线程固有）。
-696 测试全绿（685+11）; clippy 改动文件零告警（trinity-common/kmer.rs
+696 测试全绿（685+11）; clippy 改动文件零告警（ohoutrans-common/kmer.rs
 3 条为未触碰存量的工具链漂移, 留档待另行处理）。examples/regroup.rs
 离线入口: `cargo run --release -p trinity-cli --example regroup -- <fa> [cov]`。
 
@@ -3410,7 +3410,7 @@ principal_support.tsv, principal_profile_final.tsv, cand_vs_genome.paf}。
   - R70p 实际降幅（−0.8 / −2.8pp）与画像预测（1.2% / 4.3% × 62.0）吻合;
     P/F1 因短货碱基剔除**净升**（F1 +1.0~+1.9pp）——截断不只是数量口径,
     也是质量旋钮。
-- **产物**: tr_rs_out/{cl_len300,cl_len500,cl_supp10}.Trinity.principal.fa
+- **产物**: tr_rs_out/{cl_len300,cl_len500,cl_supp10}.ohoutrans.principal.fa
   留档; 顶层 cl_base 归档已恢复原状（副本在 tr_rs_out/cl_base/）。
 - **建议用法**: 需要与 StringTie 同量级的基因数口径时 `--regroup
   --regroup-reads --principal-min-len 300`（73k, F1 +1.0）; 更紧的交付
@@ -3434,7 +3434,7 @@ reads/opt-out 0-0/裸 argv 全关）。
 - 数量口径: 44,522 vs StringTie 38,549 tx（1.16×）/ 22,792 gene（1.95×）,
   从 4.65× 压到 2× 以内。
 - workspace 706 测试绿, clippy 改动文件零告警; 产物
-  tr_rs_out/cl_def.Trinity.principal.fa 留档, 顶层归档保持全量版
+  tr_rs_out/cl_def.ohoutrans.principal.fa 留档, 顶层归档保持全量版
   （106,065, 需要全集时用显式 0/0）。
 
 **新默认链**: `--regroup`（裸旗标）= 严格家族拆分 + 支持度代表 + len500/supp10
@@ -3462,7 +3462,7 @@ reads/opt-out 0-0/裸 argv 全关）。
 
 承接 09-09 转正档（len500+supp10 默认门 + BUSCO 对照 C 81.3 近乎无损）, 把去冗余交付链从 opt-in 抬为**默认开**——默认流程 = 组装 + 去冗余一条链交付:
 
-- **行为**: 裸 argv = 严格家族拆分 + reads 支持度代表 + len500/supp10 截断（产物 `*.Trinity.principal.fa` + `*.Trinity.family_map` 侧车, 主 fasta/gene_trans_map 不动）。`--regroup`/`--regroup-reads` 保留为幂等兼容; `--no-regroup` 整链回退（零副作用, 沿 --no-rtt-multi-kmer 先例）; `--principal-min-len 0 --principal-min-supp 0` 只关截断门。
+- **行为**: 裸 argv = 严格家族拆分 + reads 支持度代表 + len500/supp10 截断（产物 `*.ohoutrans.principal.fa` + `*.ohoutrans.family_map` 侧车, 主 fasta/gene_trans_map 不动）。`--regroup`/`--regroup-reads` 保留为幂等兼容; `--no-regroup` 整链回退（零副作用, 沿 --no-rtt-multi-kmer 先例）; `--principal-min-len 0 --principal-min-supp 0` 只关截断门。
 - **互斥（防歧义, 沿 --no-multi-k × --multi-k 先例）**: --no-regroup 与 --regroup/--regroup-reads/显式 supp>0 同给 → usage 报错; 显式 supp=0 不算开启, 不冲突。
 - **实现**: 仅 args.rs 解析层改默认值与蕴含链（regroup = !no_regroup; regroup∧supp>0 ⇒ reads）, regroup.rs 机制与 RegroupParams 原语 0/0 不动; 版本号 0.3.0 → 0.4.0。
 - **测试**: args 两个 regroup 测试改写为默认开语义（裸 argv 全链、--no-regroup 回退、幂等兼容、互斥报错、显式 0 不冲突）, trinity-cli 78 测全绿。

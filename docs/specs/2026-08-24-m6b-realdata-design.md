@@ -45,7 +45,7 @@ M6b 原定方向（域语法 + CDS 完整性度量）立项前探索证伪——
 ## xtask bench 蛋白回收指标
 
 - 新旗标 `--prot-ref <fa>`；缺省时将 `--ref` 转录本最长 ORF 翻译生成
-  （翻译复用 `trinity-butterfly::protein_extend::translate_codon`，xtask
+  （翻译复用 `ohoutrans-butterfly::protein_extend::translate_codon`，xtask
   为 workspace 成员可直接依赖）
 - 组装产物 DIAMOND blastx vs 蛋白参考（env `TRINITY_DIAMOND`，默认
   diamond2go 路径；makedb 按参考内容缓存）

@@ -103,6 +103,6 @@ contig header 格式（后续黄金向量任务要对齐）：
 语义差异明细（发布版 vs 源码树/内层 jar，均经字节码与行为实证）：
 
 1. **combinePaths**：`getSuffStats_wPairs` 中发布版 jar 实际执行 PairPath 合并
-   （源码树该方法的相关调用被注释）；详见 `crates/trinity-butterfly/src/pair_paths.rs` 头注释的对拍记录。
+   （源码树该方法的相关调用被注释）；详见 `crates/ohoutrans-butterfly/src/pair_paths.rs` 头注释的对拍记录。
 2. **DFS_add_path_to_graph**：发布版为更新版实现（POG 回写图）；源码树为旧版；
-   详见 `crates/trinity-butterfly/src/pog.rs` 头注释（c0 对拍据此调和）。
+   详见 `crates/ohoutrans-butterfly/src/pog.rs` 头注释（c0 对拍据此调和）。

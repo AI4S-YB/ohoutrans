@@ -43,7 +43,7 @@ PogFlow 组件级初步转录本（现状枚举，零改动）
 - `crates/trinity-cli/src/protein_guided.rs` — 编排：翻译调度、DIAMOND
   外部进程（env `TRINITY_DIAMOND` 覆盖，默认 diamond2go 环境路径）、模板
   选择、缺口轮廓、验收、断点 `.protein_guided.ok`
-- `crates/trinity-butterfly/src/protein_extend.rs` — 组件图端点的支持感知
+- `crates/ohoutrans-butterfly/src/protein_extend.rs` — 组件图端点的支持感知
   延长走图（复用 `pair_paths.rs` 内部 API）
 - `xtask pfam-prep` — 离线域语法表生成（不进运行时热路径）
 

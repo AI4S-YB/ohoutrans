@@ -1,12 +1,12 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/trinity-common",
-    "crates/trinity-kmer",
-    "crates/trinity-inchworm",
-    "crates/trinity-chrysalis",
-    "crates/trinity-butterfly",
-    "crates/trinity-cli",
+    "crates/ohoutrans-common",
+    "crates/ohoutrans-kmer",
+    "crates/ohoutrans-inchworm",
+    "crates/ohoutrans-chrysalis",
+    "crates/ohoutrans-butterfly",
+    "crates/ohoutrans",
     "xtask",
 ]
 

@@ -1,4 +1,4 @@
-# fixtures/p2 — P2 trinity-inchworm 黄金向量
+# fixtures/p2 — P2 ohoutrans-inchworm 黄金向量
 
 统一再生成入口：`cargo xtask gen-fixtures`（同时再生 P0/P1 的 kmer_golden）。
 环境约定同 `fixtures/p1/README.md`（`TRINITY_SRC`、conda gxx 可用 `TRINITY_GXX` 覆盖）。
@@ -10,7 +10,7 @@
 | `glibcrand_seed1.txt` | glibc `srand(1); rand()` 前 100 值（原版 inchworm 未 srandom → 运行时 rand() 即此序列） | `cargo xtask gen-fixtures` |
 | `glibcrand_mod2.txt` | glibc `srand(1); rand()%2` 前 50 值（inchworm_step 真平局二选一路径） | `cargo xtask gen-fixtures` |
 | `smoke.kmers.fa` | P1 `smoke.kmers.fa` 的原样拷贝（jellyfish K25 canonical dump of smoke.fa，1887 kmers）——xcheck-inchworm 的默认输入 | `cp ../p1/smoke.kmers.fa .` |
-| `smoke.orig.fa` | 原版 `Inchworm/bin/inchworm --kmers ../p1/smoke.kmers.fa --run_inchworm -K 25 --monitor 1 --DS --num_threads 1` 的 stdout（6 contig） | 原版二进制重跑（命令见 `trinity-inchworm/tests/smoke_vs_original.rs` 头注） |
+| `smoke.orig.fa` | 原版 `Inchworm/bin/inchworm --kmers ../p1/smoke.kmers.fa --run_inchworm -K 25 --monitor 1 --DS --num_threads 1` 的 stdout（6 contig） | 原版二进制重跑（命令见 `ohoutrans-inchworm/tests/smoke_vs_original.rs` 头注） |
 | `smoke.seed_order.orig.tsv` | 同上运行 `--monitor 2` 抓取的通过闸门种子序（`SEED kmer: X, count: N` → `X\tN`，12 行）——**贪心核心逐字节锁定的重放输入** | 同上 |
 
 harness 说明：
@@ -20,10 +20,10 @@ harness 说明：
 - `dump_glibcrand_golden.cpp` 是独立小程序（不链 Trinity 源），oracle 即本机
   glibc；参数 `raw`/`mod2` 两模式各自独立 `srand(1)`。
 
-Rust 对拍：`trinity-common/tests/seq_hash_golden.rs`（20 行逐行 u64 相等）与
-`trinity-inchworm/src/glibc_rand.rs` 内嵌黄金测试（100 + 50 值位级一致）。
+Rust 对拍：`ohoutrans-common/tests/seq_hash_golden.rs`（20 行逐行 u64 相等）与
+`ohoutrans-inchworm/src/glibc_rand.rs` 内嵌黄金测试（100 + 50 值位级一致）。
 
-inchworm 冒烟对拍（P2-T5，`trinity-inchworm/tests/smoke_vs_original.rs`）:
+inchworm 冒烟对拍（P2-T5，`ohoutrans-inchworm/tests/smoke_vs_original.rs`）:
 
 - **重放测试**（`replay_with_original_seed_order_is_byte_identical`）: 以
   `smoke.seed_order.orig.tsv` 的原版种子序重放 populate → 默认剪枝 →

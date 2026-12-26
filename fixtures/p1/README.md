@@ -1,4 +1,4 @@
-# fixtures/p1 — P1 trinity-kmer 对拍 fixtures
+# fixtures/p1 — P1 ohoutrans-kmer 对拍 fixtures
 
 各 fixture 的来源与再生成命令。统一入口：`cargo xtask xcheck-kmer`（三项 oracle 对拍，
 临时产物在 `target/xcheck/`，不落仓库）。
@@ -54,8 +54,8 @@ export PATH="$TRINITY_SRC/trinity-plugins/seqtk-trinity:$(dirname $JF):$PATH"
 ## xcheck-kmer 三项对拍（live，不用上表黄金）
 
 1. dump 多重集：`$JF count -m 25 -s 100M [-canonical] && dump -L 1` vs
-   `trinity-kmer count`——DS/canonical 双模式 `sort` 后逐字节；
-2. coverage-stats：`$STATS ... --num_threads 1` vs `trinity-kmer coverage-stats`——
+   `ohoutrans-kmer count`——DS/canonical 双模式 `sort` 后逐字节；
+2. coverage-stats：`$STATS ... --num_threads 1` vs `ohoutrans-kmer coverage-stats`——
    tid 列切除后排序比较（smoke 用 [1] 的 jellyfish dump，edge 用 checked-in kmers）；
-3. diginorm 端到端：`$NORM --pairs_together`（perl/PATH 见上）vs `trinity-kmer diginorm`
+3. diginorm 端到端：`$NORM --pairs_together`（perl/PATH 见上）vs `ohoutrans-kmer diginorm`
    ——三组 PE（DS maxC200 / SS-F maxC200 / DS maxC2 rand 路径）left/right.norm.fq 逐字节。

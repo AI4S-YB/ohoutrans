@@ -1,0 +1,12 @@
+[package]
+name = "ohoutrans-inchworm"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ohoutrans-common = { path = "../ohoutrans-common" }
+ohoutrans-kmer = { path = "../ohoutrans-kmer" }
+rustc-hash = { workspace = true }
+dashmap = { workspace = true }
+rayon = { workspace = true }
+mimalloc = { workspace = true }

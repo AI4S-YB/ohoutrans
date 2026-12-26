@@ -1,0 +1,10 @@
+[package]
+name = "ohoutrans-kmer"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ohoutrans-common = { path = "../ohoutrans-common" }
+rayon = { workspace = true }
+rustc-hash = { workspace = true }
+mimalloc = { workspace = true }

@@ -1,0 +1,11 @@
+[package]
+name = "ohoutrans-chrysalis"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ohoutrans-common = { path = "../ohoutrans-common" }
+ohoutrans-inchworm = { path = "../ohoutrans-inchworm" }
+rayon = { workspace = true }
+rustc-hash = { workspace = true }
+mimalloc = { workspace = true }

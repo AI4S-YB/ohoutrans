@@ -16,7 +16,7 @@ fq.gz 合计 ~5.0 GB 解压前 23.4 MB gz / 118 MB fq），diginorm 后 both.fa 
 | `--CPU 1 --max_memory 2G`（同数据） | ~35 s | （低于左值） | 2147 MB | <0.40× |
 
 产出 92 条转录本；`--CPU 1` 与 `--CPU 8 --inchworm_cpu 1` 最终
-`*.Trinity.fasta` **逐字节一致**（GFF/RTT/quantify 的 -t 确定性验证；
+`*.ohoutrans.fasta` **逐字节一致**（GFF/RTT/quantify 的 -t 确定性验证；
 inchworm 自身 PARALLEL 轮的种子平局序差异为原版固有，与本裁定无关）。
 
 ### 2. 分阶段已知峰值（docs/benchmarks.md P1 审查补记）
@@ -40,7 +40,7 @@ inchworm 自身 PARALLEL 轮的种子平局序差异为原版固有，与本裁�
 
 | 条件 | 首选项 |
 |---|---|
-| 单文件输入（fq/fa）> 2 GB，或 both.fa > 4 GB | 零拷贝流式记录迭代（trinity-common） |
+| 单文件输入（fq/fa）> 2 GB，或 both.fa > 4 GB | 零拷贝流式记录迭代（ohoutrans-common） |
 | 全管线峰值 RSS > 2× --max_memory（护栏放行后仍被 OOM kill） | 分片开放寻址表（按 kmer 哈希分片, 内存=1×表） |
 | diginorm 阶段 RSS > 8× 输入字节数且 --CPU 无法压下 | diginorm 管道化（raw/fa/both/stats 多副本流式化） |
 | dense 数据（distinct k-mer ≈ 输入碱基数）下计数 RSS > 12× 表大小 | 分片开放寻址表 |

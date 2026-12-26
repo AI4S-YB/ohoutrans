@@ -2,7 +2,7 @@
 //!
 //! 输入: bench 缓存（cache 根 / out 目录, 内含 chrysalis/Component_bins 的
 //! c*.graph.out + c*.graph.reads）与参照转录本 FASTA。对每个组件以**库方式**
-//! 离线重跑 trinity-butterfly 的 classic 引擎（read 支持过滤放宽到
+//! 离线重跑 ohoutrans-butterfly 的 classic 引擎（read 支持过滤放宽到
 //! min_read_support=1, 管线零改动、不重跑组装）, 收集候选转录本,
 //! （特性面精简后 PogFlow 已移除; classic 头无 support 字段 → 该列填 -1）,
 //! 提取全长级特征（序列浅特征 + 最长 ORF + 25-mer 覆盖度形状 + read 支持）,
@@ -21,9 +21,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rayon::prelude::*;
-use trinity_butterfly::{run_component, ComponentParams};
-use trinity_common::kmer::{get_ds_kmer_val, kmer_to_intval};
-use trinity_kmer::counter::CountMap;
+use ohoutrans_butterfly::{run_component, ComponentParams};
+use ohoutrans_common::kmer::{get_ds_kmer_val, kmer_to_intval};
+use ohoutrans_kmer::counter::CountMap;
 
 const KMER: usize = 25; // 计数表键长（graph KMER_SIZE; graph.out 顶点名长 24）
 
@@ -196,7 +196,7 @@ pub fn counts_for_out_dir(asm_out: &Path, override_path: &str) -> (CountMap, Str
         asm_out.join("mer_counts.25.asm.rs.bin")
     };
     if bin.is_file() {
-        let m = trinity_kmer::counter::load_counts_bin(&bin, KMER, true)
+        let m = ohoutrans_kmer::counter::load_counts_bin(&bin, KMER, true)
             .unwrap_or_else(|e| panic!("load {}: {e}", bin.display()));
         return (m, format!("bin {}", bin.display()));
     }
@@ -218,7 +218,7 @@ pub fn counts_for_out_dir(asm_out: &Path, override_path: &str) -> (CountMap, Str
                 fa.push(b'\n');
             }
         }
-        let m = trinity_kmer::counter::KmerCountTable::count_fasta_data_with_capacity(
+        let m = ohoutrans_kmer::counter::KmerCountTable::count_fasta_data_with_capacity(
             &fa,
             KMER,
             true,

@@ -6,9 +6,9 @@
 
 **Goal:** 拟南芥真实 RNA-seq（抽样 10M PE 对）上跑 classic/PogFlow/M5/M6a 四配置 xtask bench，沉淀蛋白级回收指标（P_full/P70），按泛化验证型 Gate 判定并入档。
 
-**Architecture:** 数据准备走一次性幂等脚本（ENA 选样下载 + Ensembl Plants 参考 + seqkit 确定性抽样）；xtask bench 增加 `--prot-ref` 与 DIAMOND 蛋白回收指标（参考缺省时转录本最长 ORF 翻译，复用 trinity-butterfly 的 translate_codon）；四配置跑 bench（缓存惯例）；M6a 延长诊断重演；Gate 表入档。主工程（crates/）零改动。
+**Architecture:** 数据准备走一次性幂等脚本（ENA 选样下载 + Ensembl Plants 参考 + seqkit 确定性抽样）；xtask bench 增加 `--prot-ref` 与 DIAMOND 蛋白回收指标（参考缺省时转录本最长 ORF 翻译，复用 ohoutrans-butterfly 的 translate_codon）；四配置跑 bench（缓存惯例）；M6a 延长诊断重演；Gate 表入档。主工程（crates/）零改动。
 
-**Tech Stack:** xtask（已依赖 trinity-butterfly/sha2/flate2）+ DIAMOND 2.2.4（env `TRINITY_DIAMOND`，默认 `/public/home/senior007/miniconda3/envs/diamond2go/bin/diamond`）+ seqkit（`/public/home/senior007/miniconda3/bin/seqkit`）+ ENA/Ensembl Plants HTTPS。
+**Tech Stack:** xtask（已依赖 ohoutrans-butterfly/sha2/flate2）+ DIAMOND 2.2.4（env `TRINITY_DIAMOND`，默认 `/public/home/senior007/miniconda3/envs/diamond2go/bin/diamond`）+ seqkit（`/public/home/senior007/miniconda3/bin/seqkit`）+ ENA/Ensembl Plants HTTPS。
 
 ---
 
@@ -174,7 +174,7 @@ Expected: FAIL（两函数未定义）
 
 - [x] **Step 3: 实现（bench.rs 追加; 顶部 use 增补）**
 
-顶部补: `use trinity_butterfly::protein_extend::translate_codon;`
+顶部补: `use ohoutrans_butterfly::protein_extend::translate_codon;`
 
 ```rust
 // ---------------------------------------------------------------------------

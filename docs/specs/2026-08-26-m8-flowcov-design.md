@@ -22,7 +22,7 @@ DP 只剩路径长度可分）。
 
 ## 机制
 
-融合点：`crates/trinity-butterfly/src/component.rs::digraph_to_flow`
+融合点：`crates/ohoutrans-butterfly/src/component.rs::digraph_to_flow`
 
 ```
 现状:  w = max(pog_w, read_w, 1)            // 无证据边恒 1

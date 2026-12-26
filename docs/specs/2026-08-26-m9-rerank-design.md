@@ -17,7 +17,7 @@ M9 换了问题层级：**全长转录本级**——ORF/密码子结构、嵌合
 
 ## 数据集构建（xtask export-candidates）
 
-- 候选来源：xtask 直接以库调用 `trinity_butterfly::run_component`
+- 候选来源：xtask 直接以库调用 `ohoutrans_butterfly::run_component`
   （PogFlow 引擎, min_read_support=1 放宽, min_len=200, flow_cov=None），
   离线消费 bench 缓存的 `c*.graph.out/.graph.reads`——**管线零改动、不重跑组装**；
 - 特征列（全部推理时可得）：len、support（read 支持计数）、GC、熵、

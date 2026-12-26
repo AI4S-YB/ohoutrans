@@ -6,7 +6,7 @@
 
 **Architecture:** POG 图构建后，用 `combined_read_hash` 的 PairPath 数据统计每条边被多少 read 路径覆盖，将其作为额外权重注入 FlowGraph。剥离后对每条产出路径计数 PairPath 兼容数，低于 `min_read_support` 的路径被过滤。经典引擎的 read-reinforcement 语义以简化形式复现。
 
-**Tech Stack:** 既有 trinity-butterfly + trinity-flow；无新依赖。
+**Tech Stack:** 既有 ohoutrans-butterfly + trinity-flow；无新依赖。
 
 ---
 
@@ -31,8 +31,8 @@ POG 图（现有 seqvertex_graph）
 ## 文件结构
 
 ```
-crates/trinity-butterfly/src/component.rs  # PogFlow 分支扩展
-crates/trinity-butterfly/src/pair_paths.rs  # PairPath::edge_coverage 公共方法
+crates/ohoutrans-butterfly/src/component.rs  # PogFlow 分支扩展
+crates/ohoutrans-butterfly/src/pair_paths.rs  # PairPath::edge_coverage 公共方法
 docs/opt-log.md
 ```
 
@@ -40,7 +40,7 @@ docs/opt-log.md
 
 ### Task 1: PairPath 边覆盖统计 + 路径兼容计数（TDD）
 
-**Files:** Modify `crates/trinity-butterfly/src/pair_paths.rs`
+**Files:** Modify `crates/ohoutrans-butterfly/src/pair_paths.rs`
 
 - [ ] **Step 1: 失败测试**
 
@@ -106,7 +106,7 @@ pub fn path_read_support(s: &SuffStats, path: &[i32]) -> i64 {
 
 ### Task 2: PogFlow 分支注入 read 支持（TDD + 验证）
 
-**Files:** Modify `crates/trinity-butterfly/src/component.rs`
+**Files:** Modify `crates/ohoutrans-butterfly/src/component.rs`
 
 - [ ] **Step 1: digraph_to_flow 加 read 覆盖参数**
 

@@ -18,10 +18,10 @@ fn main() {
         Some("xcheck-inchworm") => xcheck_inchworm(&args[1..]),
         Some("xcheck-chrysalis") => xcheck_chrysalis(&args[1..]),
         Some("xcheck-butterfly") => xcheck_butterfly(&args[1..]),
-        Some("eval-trinity") => eval_trinity_cmd(&args[1..]),
+        Some("eval-upstream") => eval_upstream_cmd(&args[1..]),
         Some("bench") => std::process::exit(crate::bench::run(&args[1..])),
         Some("export-candidates") => std::process::exit(crate::export_candidates::run(&args[1..])),
-        Some("xcheck-trinity") => xcheck_trinity(&args[1..]),
+        Some("xcheck-upstream") => xcheck_upstream(&args[1..]),
         Some(other) => {
             eprintln!(
                 "未知任务: {other}\n用法: cargo xtask <gen-fixtures|xcheck-kmer|xcheck-inchworm>"
@@ -325,17 +325,17 @@ fn xcheck_kmer(args: &[String]) {
 
     // 我们的二进制先构建一次，三个检查共用
     let status = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-        .args(["build", "--release", "-p", "trinity-kmer"])
+        .args(["build", "--release", "-p", "ohoutrans-kmer"])
         .current_dir(&root)
         .status()
         .expect("无法启动 cargo");
-    assert!(status.success(), "cargo build -p trinity-kmer 失败");
-    let rs_bin = root.join("target/release/trinity-kmer");
+    assert!(status.success(), "cargo build -p ohoutrans-kmer 失败");
+    let rs_bin = root.join("target/release/ohoutrans-kmer");
 
     let mut failed = 0usize;
     println!("== xcheck-kmer（reads: {}）==\n", reads.display());
 
-    // [1] jellyfish dump vs trinity-kmer count；顺带产出 [2] 用的 kmers 表
+    // [1] jellyfish dump vs ohoutrans-kmer count；顺带产出 [2] 用的 kmers 表
     let kmers_table = work.join("jf.canonical.kmers.fa");
     match xcheck_dump(&root, &jf, &rs_bin, &work, &reads, &kmers_table) {
         Ok(stat) => println!("[1/3] dump 多重集 vs jellyfish: PASS ({stat})"),
@@ -373,7 +373,7 @@ fn xcheck_kmer(args: &[String]) {
     }
 }
 
-/// [1] jellyfish count+dump vs trinity-kmer count，DS 与 canonical 两模式，
+/// [1] jellyfish count+dump vs ohoutrans-kmer count，DS 与 canonical 两模式，
 /// 排序后逐字节比较（`sort | cmp` 等价）。kmers_out 收到 canonical 模式的
 /// jellyfish dump（[2] 的 kmers 表，顺带验证链路）。
 fn xcheck_dump(
@@ -447,7 +447,7 @@ fn xcheck_dump(
     ))
 }
 
-/// [2] 原版 fastaToKmerCoverageStats vs trinity-kmer coverage-stats（DS 默认），
+/// [2] 原版 fastaToKmerCoverageStats vs ohoutrans-kmer coverage-stats（DS 默认），
 /// tid 列切除后排序比较。smoke 用 [1] 的 jellyfish dump 作 kmers 表；
 /// edge fixture 用 checked-in edge.kmers.fa（短 read/0 计数/-0/-nan 路径）。
 fn xcheck_stats(
@@ -510,7 +510,7 @@ fn xcheck_stats(
     ))
 }
 
-/// [3] 原版 insilico_read_normalization.pl vs trinity-kmer diginorm（PE、--pairs_together），
+/// [3] 原版 insilico_read_normalization.pl vs ohoutrans-kmer diginorm（PE、--pairs_together），
 /// left/right 输出逐字节比较。三组: DS maxC200 / SS-F maxC200（互补链回归）/ DS maxC2（rand 路径）。
 fn xcheck_diginorm(
     perl: &Path,
@@ -831,12 +831,12 @@ fn xcheck_inchworm(args: &[String]) {
     // 我们的二进制先构建一次，四个检查共用（两侧各自 CWD——kmers 模式会写 CWD 的
     // inchworm.kmer_count，须隔离避免互踩）
     let status = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-        .args(["build", "--release", "-p", "trinity-inchworm"])
+        .args(["build", "--release", "-p", "ohoutrans-inchworm"])
         .current_dir(&root)
         .status()
         .expect("无法启动 cargo");
-    assert!(status.success(), "cargo build -p trinity-inchworm 失败");
-    let rs_bin = root.join("target/release/inchworm");
+    assert!(status.success(), "cargo build -p ohoutrans-inchworm 失败");
+    let rs_bin = root.join("target/release/ohoutrans-inchworm");
 
     // 默认（smoke fixture）严格: rc 多重集须完全相等;显式 --kmers/--reads（大输入）:
     // 差异率统计 warning-only（既定平局带，见各检查注）
@@ -1382,7 +1382,7 @@ fn xc_quantify_reads(ours: &Path, orig: &Path, graph_tmp: &Path) -> Result<Strin
 /// `base` = listing 的 `.../Cbin<N>/c<id>` 逻辑前缀（记录在其父目录的包里）。
 fn pack_rec(base: &Path, pack_name: &str, id: u64, kind: u64) -> Result<Vec<u8>, String> {
     let dir = base.parent().map(|d| d.to_path_buf()).unwrap_or_default();
-    trinity_chrysalis::pack::read_entry(&dir, pack_name, id, kind).map_err(|e| e.to_string())
+    ohoutrans_chrysalis::pack::read_entry(&dir, pack_name, id, kind).map_err(|e| e.to_string())
 }
 
 fn xcheck_chrysalis(args: &[String]) {
@@ -1441,12 +1441,12 @@ fn xcheck_chrysalis(args: &[String]) {
     });
 
     let status = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-        .args(["build", "--release", "-p", "trinity-chrysalis"])
+        .args(["build", "--release", "-p", "ohoutrans-chrysalis"])
         .current_dir(&root)
         .status()
         .expect("无法启动 cargo");
-    assert!(status.success(), "cargo build -p trinity-chrysalis 失败");
-    let rs = root.join("target/release/trinity-chrysalis");
+    assert!(status.success(), "cargo build -p ohoutrans-chrysalis 失败");
+    let rs = root.join("target/release/ohoutrans-chrysalis");
 
     let work = root.join("target/xcheck");
     let _ = std::fs::remove_dir_all(&work);
@@ -1787,10 +1787,10 @@ fn xcheck_chrysalis(args: &[String]) {
             // 我们侧为打包布局（tmp.pack）: 按 (id, kind) 从包读记录;
             // 原版侧仍是 per-component 文件。
             for (ext, kind) in [
-                ("graph.tmp", trinity_chrysalis::pack::KIND_GRAPH_TMP),
-                ("reads.tmp", trinity_chrysalis::pack::KIND_READS_TMP),
+                ("graph.tmp", ohoutrans_chrysalis::pack::KIND_GRAPH_TMP),
+                ("reads.tmp", ohoutrans_chrysalis::pack::KIND_READS_TMP),
             ] {
-                let ours_b = pack_rec(&base_p, trinity_chrysalis::pack::TMP_PACK, id, kind)?;
+                let ours_b = pack_rec(&base_p, ohoutrans_chrysalis::pack::TMP_PACK, id, kind)?;
                 let orig_f = orig.join("Component_bins").join(&rel).with_extension(ext);
                 if ours_b != read_s(&orig_f).into_bytes() {
                     return Err(format!(
@@ -1841,15 +1841,15 @@ fn xcheck_chrysalis(args: &[String]) {
             );
             let g_b = pack_rec(
                 &base,
-                trinity_chrysalis::pack::TMP_PACK,
+                ohoutrans_chrysalis::pack::TMP_PACK,
                 id,
-                trinity_chrysalis::pack::KIND_GRAPH_TMP,
+                ohoutrans_chrysalis::pack::KIND_GRAPH_TMP,
             )?;
             let r_b = pack_rec(
                 &base,
-                trinity_chrysalis::pack::TMP_PACK,
+                ohoutrans_chrysalis::pack::TMP_PACK,
                 id,
-                trinity_chrysalis::pack::KIND_READS_TMP,
+                ohoutrans_chrysalis::pack::KIND_READS_TMP,
             )?;
             for p in [&og, &yg] {
                 std::fs::write(p, &g_b).unwrap();
@@ -1974,9 +1974,9 @@ fn xcheck_chrysalis(args: &[String]) {
             .join(base0.strip_prefix(ours.join("bins")).unwrap());
         let all_g = pack_rec(
             &all_base0,
-            trinity_chrysalis::pack::GRAPHS_PACK,
+            ohoutrans_chrysalis::pack::GRAPHS_PACK,
             id0,
-            trinity_chrysalis::pack::KIND_GRAPH_OUT,
+            ohoutrans_chrysalis::pack::KIND_GRAPH_OUT,
         )?;
         if read_s(&ours_qg).into_bytes() != all_g {
             return Err(format!(
@@ -1994,9 +1994,9 @@ fn xcheck_chrysalis(args: &[String]) {
             smoke.join(format!("{tag0}.graph.reads")),
             pack_rec(
                 &all_base0,
-                trinity_chrysalis::pack::GRAPHS_PACK,
+                ohoutrans_chrysalis::pack::GRAPHS_PACK,
                 id0,
-                trinity_chrysalis::pack::KIND_GRAPH_READS,
+                ohoutrans_chrysalis::pack::KIND_GRAPH_READS,
             )?,
         )
         .unwrap();
@@ -2062,7 +2062,7 @@ fn xcheck_chrysalis(args: &[String]) {
 //      黄金固化到 fixtures/p4/<c>/allprobPaths.{em,noem}.fasta（缺失或 --regen
 //      时生成）；注意**黄金用发布版 jar**——源码树（getSuffStats_wPairs 的
 //      combinePaths 调用被注释、DFS_add_path_to_graph 旧版）与发布 jar 行为
-//      有偏差，发布 jar 才是最终裁判（见 crates/trinity-butterfly/src/pair_paths.rs
+//      有偏差，发布 jar 才是最终裁判（见 crates/ohoutrans-butterfly/src/pair_paths.rs
 //      与 pog.rs 的对拍记录）。
 //   2. 我们的 `butterfly` CLI 跑同样两形态。
 //   3. 比较：全行（header+序列）多重集完全一致 → PASS；否则降级为
@@ -2137,15 +2137,15 @@ fn xcheck_butterfly(args: &[String]) {
             "build",
             "--release",
             "-p",
-            "trinity-butterfly",
+            "ohoutrans-butterfly",
             "--bin",
-            "butterfly",
+            "ohoutrans-butterfly",
         ])
         .current_dir(&root)
         .status()
         .expect("无法启动 cargo");
     assert!(status.success(), "cargo build butterfly 失败");
-    let bfly = root.join("target/release/butterfly");
+    let bfly = root.join("target/release/ohoutrans-butterfly");
 
     println!("== xcheck-butterfly（jar: {}）==\n", jar.display());
     let mut failed = 0usize;
@@ -2293,9 +2293,9 @@ fn xcheck_butterfly(args: &[String]) {
     }
 }
 
-// ============ Task5: eval-trinity / xcheck-trinity（三层验证第 3 层：端到端） ============
+// ============ Task5: eval-upstream / xcheck-upstream（三层验证第 3 层：端到端） ============
 
-use trinity_butterfly::align::run_nw_alignment;
+use ohoutrans_butterfly::align::run_nw_alignment;
 
 /// 归一化（rc 双链等价）后的序列多重集。
 fn seq_ms_rc(recs: &[(String, String)]) -> std::collections::BTreeMap<String, usize> {
@@ -2332,7 +2332,7 @@ struct EvalOutcome {
 
 /// 端到端 eval：精确匹配（rc 多重集交集）+ ≥99% 一致性聚类（nw_gotoh 全局比对，
 /// 长度差 >10% 不算候选；覆盖按 matches ≥ 0.90×较长序列 的双向包含近似）。
-fn eval_trinity_fna(ours_fna: &Path, orig_fna: &Path) -> Result<EvalOutcome, String> {
+fn eval_upstream_fna(ours_fna: &Path, orig_fna: &Path) -> Result<EvalOutcome, String> {
     let ours = read_fasta_records(&std::fs::read(ours_fna).map_err(|e| e.to_string())?);
     let orig = read_fasta_records(&std::fs::read(orig_fna).map_err(|e| e.to_string())?);
     let ms_ours = seq_ms_rc(&ours);
@@ -2390,7 +2390,7 @@ fn eval_trinity_fna(ours_fna: &Path, orig_fna: &Path) -> Result<EvalOutcome, Str
     let lens_only_ours: Vec<usize> = only_ours.iter().map(|s| s.len()).collect();
 
     let report = format!(
-        "# eval-trinity 报告\n\n\
+        "# eval-upstream 报告\n\n\
 - 我们: `{}`\n- 原版: `{}`\n\n\
 | 指标 | 我们 | 原版 |\n|---|---|---|\n\
 | 转录本总数 | {n_ours} | {n_orig} |\n\
@@ -2431,24 +2431,24 @@ fn eval_trinity_fna(ours_fna: &Path, orig_fna: &Path) -> Result<EvalOutcome, Str
     })
 }
 
-/// `cargo xtask eval-trinity <ours.fasta> <orig.fasta>`：打印 + 记 docs/eval-trinity-report.md。
-fn eval_trinity_cmd(args: &[String]) {
+/// `cargo xtask eval-upstream <ours.fasta> <orig.fasta>`：打印 + 记 docs/eval-upstream-report.md。
+fn eval_upstream_cmd(args: &[String]) {
     let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     if pos.len() != 2 {
-        eprintln!("用法: cargo xtask eval-trinity <ours.Trinity.fasta> <orig.Trinity.fasta>");
+        eprintln!("用法: cargo xtask eval-upstream <ours.ohoutrans.fasta> <orig.Trinity.fasta>");
         std::process::exit(2);
     }
-    let out = eval_trinity_fna(Path::new(pos[0]), Path::new(pos[1])).unwrap_or_else(|e| {
+    let out = eval_upstream_fna(Path::new(pos[0]), Path::new(pos[1])).unwrap_or_else(|e| {
         eprintln!("eval 失败: {e}");
         std::process::exit(1);
     });
     println!("{}", out.report);
-    let dst = workspace_root().join("docs/eval-trinity-report.md");
+    let dst = workspace_root().join("docs/eval-upstream-report.md");
     std::fs::write(&dst, &out.report).unwrap();
     println!("（已写入 {}）", dst.display());
 }
 
-// ---- xcheck-trinity ----
+// ---- xcheck-upstream ----
 
 fn trinity_env_bin() -> PathBuf {
     PathBuf::from("/public/home/senior007/miniconda3/envs/trinity/bin")
@@ -2520,7 +2520,7 @@ fn bothfa_ms(path: &Path) -> std::collections::BTreeMap<String, usize> {
     count_multiset(recs.iter().map(|(h, s)| format!("{h}\x00{s}")))
 }
 
-fn run_orig_trinity(
+fn run_upstream_bin(
     left: &Path,
     right: &Path,
     out: &Path,
@@ -2573,14 +2573,14 @@ fn run_orig_trinity(
     }
 }
 
-fn run_our_trinity(
+fn run_ohoutrans_bin(
     left: &Path,
     right: &Path,
     out: &Path,
     ss: Option<&str>,
     extra: &[&str],
 ) -> Result<(), String> {
-    let cli = workspace_root().join("target/release/trinity-cli");
+    let cli = workspace_root().join("target/release/ohoutrans");
     let mut cmd = Command::new(cli);
     cmd.args(["--seqType", "fq"])
         .arg("--left")
@@ -2596,20 +2596,20 @@ fn run_our_trinity(
     cmd.args(extra);
     let st = cmd
         .status()
-        .map_err(|e| format!("无法启动 trinity-cli: {e}"))?;
+        .map_err(|e| format!("无法启动 ohoutrans: {e}"))?;
     if st.success() {
         Ok(())
     } else {
-        Err(format!("trinity-cli 失败({st})"))
+        Err(format!("ohoutrans 失败({st})"))
     }
 }
 
-/// `cargo xtask xcheck-trinity [--full]`
+/// `cargo xtask xcheck-upstream [--full]`
 /// 默认（快）: 截断 50000 PE reads 端到端对拍 + eval; 判定双方均产出 Trinity.fasta 且
 /// 双向覆盖率 ≥ 90%。--full: 全量。附带 SS(RF) 合成小集 + both.fa 互喂抽查。
-fn xcheck_trinity(args: &[String]) {
+fn xcheck_upstream(args: &[String]) {
     let full = args.iter().any(|a| a == "--full");
-    let root = workspace_root().join("target/xcheck-trinity");
+    let root = workspace_root().join("target/xcheck-upstream");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("reads")).unwrap();
     let sd = sample_data_dir();
@@ -2628,29 +2628,29 @@ fn xcheck_trinity(args: &[String]) {
     };
 
     // ---- 2. 双侧管线 ----
-    let orig_out = PathBuf::from("/tmp/xcheck-trinity-orig/trinity_out");
+    let orig_out = PathBuf::from("/tmp/xcheck-upstream-orig/trinity_out");
     let _ = std::fs::remove_dir_all(orig_out.parent().unwrap());
     std::fs::create_dir_all(orig_out.parent().unwrap()).unwrap();
     println!("[2/5] 原版全管线（/tmp 独立目录）...");
     let t0 = std::time::Instant::now();
-    run_orig_trinity(l, r, &orig_out, None, &[]).unwrap_or_else(|e| {
+    run_upstream_bin(l, r, &orig_out, None, &[]).unwrap_or_else(|e| {
         eprintln!("FAIL: {e}");
         std::process::exit(1);
     });
     println!("      原版完成: {:.1}s", t0.elapsed().as_secs_f64());
     let our_out = root.join("out");
-    println!("[3/5] 我们的全管线（target/xcheck-trinity/out）...");
+    println!("[3/5] 我们的全管线（target/xcheck-upstream/out）...");
     let t1 = std::time::Instant::now();
     // --no_cleanup: 保留 both.fa 供互喂抽查（原版收尾后也保留 both.fa）
-    run_our_trinity(l, r, &our_out, None, &["--no_cleanup"]).unwrap_or_else(|e| {
+    run_ohoutrans_bin(l, r, &our_out, None, &["--no_cleanup"]).unwrap_or_else(|e| {
         eprintln!("FAIL: {e}");
         std::process::exit(1);
     });
     println!("      我们完成: {:.1}s", t1.elapsed().as_secs_f64());
 
-    let orig_fna = PathBuf::from("/tmp/xcheck-trinity-orig/trinity_out.Trinity.fasta");
-    // 注: trinity-cli 输出 <abs out>.Trinity.fasta
-    let our_fna = PathBuf::from(format!("{}.Trinity.fasta", our_out.display()));
+    let orig_fna = PathBuf::from(format!("{}.Trinity.fasta", orig_out.display()));
+    // 注: ohoutrans 输出 <abs out>.ohoutrans.fasta
+    let our_fna = PathBuf::from(format!("{}.ohoutrans.fasta", our_out.display()));
     for (p, tag) in [(&our_fna, "我们"), (&orig_fna, "原版")] {
         if !p.is_file() {
             println!("[4/5] FAIL: {tag}未产出 {}", p.display());
@@ -2660,7 +2660,7 @@ fn xcheck_trinity(args: &[String]) {
 
     // ---- 3. eval ----
     println!("[4/5] eval...");
-    let ev = eval_trinity_fna(&our_fna, &orig_fna).unwrap();
+    let ev = eval_upstream_fna(&our_fna, &orig_fna).unwrap();
     println!("{}", ev.report);
 
     // ---- 4. both.fa 互喂抽查 ----
@@ -2684,18 +2684,18 @@ fn xcheck_trinity(args: &[String]) {
     std::fs::create_dir_all(&ss_dir).unwrap();
     let (ssl, ssr) = (ss_dir.join("left.fq"), ss_dir.join("right.fq"));
     synth_ss_pair(&ssl, &ssr, 5_000);
-    let ss_orig_out = PathBuf::from("/tmp/xcheck-trinity-orig-ss/trinity_out");
+    let ss_orig_out = PathBuf::from("/tmp/xcheck-upstream-orig-ss/trinity_out");
     let _ = std::fs::remove_dir_all(ss_orig_out.parent().unwrap());
     std::fs::create_dir_all(ss_orig_out.parent().unwrap()).unwrap();
     let ss_our_out = root.join("ss/out");
     println!("[SS] 5000-read 合成 RF 小集双侧跑（informational）...");
     let mut ss_section = String::new();
-    let ss_our_fna = PathBuf::from(format!("{}.Trinity.fasta", ss_our_out.display()));
+    let ss_our_fna = PathBuf::from(format!("{}.ohoutrans.fasta", ss_our_out.display()));
     let ss_orig_fna = PathBuf::from(format!("{}.Trinity.fasta", ss_orig_out.display()));
     // 注: 原版 seqtk-trinity 在 perl ithreads 并发转换处对本合成集反复 SIGSEGV
     // （同一命令直接在 shell 跑正常——原版工具链缺陷）; SS 变体原版走 --NO_SEQTK
     // （纯 perl fq→fa）, 两侧统一 --no_normalize_reads 绕开归一化里的 seqtk。
-    let orig_ok = run_orig_trinity(
+    let orig_ok = run_upstream_bin(
         &ssl,
         &ssr,
         &ss_orig_out,
@@ -2704,7 +2704,7 @@ fn xcheck_trinity(args: &[String]) {
     )
     .map_err(|e| println!("  原版 SS 失败: {e}"))
     .is_ok();
-    let our_ok = run_our_trinity(
+    let our_ok = run_ohoutrans_bin(
         &ssl,
         &ssr,
         &ss_our_out,
@@ -2714,7 +2714,7 @@ fn xcheck_trinity(args: &[String]) {
     .map_err(|e| println!("  我们 SS 失败: {e}"))
     .is_ok();
     if orig_ok && our_ok && ss_our_fna.is_file() && ss_orig_fna.is_file() {
-        if let Ok(ev) = eval_trinity_fna(&ss_our_fna, &ss_orig_fna) {
+        if let Ok(ev) = eval_upstream_fna(&ss_our_fna, &ss_orig_fna) {
             println!(
                 "  SS(RF): 我们 {} 条 / 原版 {} 条；覆盖率 我们 {:.1}% / 原版 {:.1}%",
                 ev.n_ours, ev.n_orig, ev.cov_ours, ev.cov_orig
@@ -2740,15 +2740,15 @@ fn xcheck_trinity(args: &[String]) {
     let pass = ev.cov_ours >= THRESH && ev.cov_orig >= THRESH;
     let mode = if full { "full" } else { "fast(50000)" };
     let summary = format!(
-        "# xcheck-trinity 报告（{mode}）\n\n由 `cargo xtask xcheck-trinity{flag}` 生成。\n\n{report}\n## both.fa 互喂抽查\n\n- {both_note}\n{ss_section}\n## 判定\n\n- 双向覆盖率 我们 {:.1}% / 原版 {:.1}%，阈值 {THRESH}% → **{pass}**\n",
+        "# xcheck-upstream 报告（{mode}）\n\n由 `cargo xtask xcheck-upstream{flag}` 生成。\n\n{report}\n## both.fa 互喂抽查\n\n- {both_note}\n{ss_section}\n## 判定\n\n- 双向覆盖率 我们 {:.1}% / 原版 {:.1}%，阈值 {THRESH}% → **{pass}**\n",
         ev.cov_ours, ev.cov_orig,
         flag = if full { " --full" } else { "" },
         report = ev.report, both_note = both_note, ss_section = ss_section,
         pass = if pass { "PASS" } else { "FAIL" },
     );
-    let dst = workspace_root().join("docs/xcheck-trinity-report.md");
+    let dst = workspace_root().join("docs/xcheck-upstream-report.md");
     std::fs::write(&dst, &summary).unwrap();
-    println!("\nxcheck-trinity({mode}): 双向覆盖率 我们 {:.1}% / 原版 {:.1}%（阈值 {THRESH}%）→ {}（报告: {}）",
+    println!("\nxcheck-upstream({mode}): 双向覆盖率 我们 {:.1}% / 原版 {:.1}%（阈值 {THRESH}%）→ {}（报告: {}）",
         ev.cov_ours, ev.cov_orig, if pass { "PASS" } else { "FAIL" }, dst.display());
     if !pass {
         std::process::exit(1);

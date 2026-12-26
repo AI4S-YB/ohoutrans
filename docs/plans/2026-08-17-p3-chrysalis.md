@@ -1,16 +1,16 @@
-# P3 trinity-chrysalis — Trinity Rust 复刻实施计划
+# P3 ohoutrans-chrysalis — Trinity Rust 复刻实施计划
 
 > **状态（2026-08-17，P3 验证门通过）**: **8/8 任务全部完成**（Task 0–8，分支 p3-chrysalis）。
 > 验证门：build ok、test 340/340、clippy -D warnings 通过、fmt 通过、xcheck-chrysalis 7/7、
 > xcheck-inchworm 回归 4/4、xcheck-kmer 回归 3/3。基准与对拍数字见 `docs/benchmarks.md`
 > （2026-08-17 chrysalis 全链路条：-t 1 快 ~1.2× / RSS ~1/3.2，-t 4 慢于原版 OMP——
-> ReadsToTranscripts 并行度为 P4 优化项），移植映射见 `docs/porting-map.md` trinity-chrysalis
+> ReadsToTranscripts 并行度为 P4 优化项），移植映射见 `docs/implementation-map.md` ohoutrans-chrysalis
 > 节。本计划以 `### Task N` 标题组织（无 `- [ ]` 步骤 checkbox，故无勾选动作——
 > 以本状态行代之）。
 
-**Goal:** 实现 trinity-chrysalis crate：六个子阶段的完整移植（GraphFromFasta 焊接聚类 / BubbleUpClustering / CreateIwormFastaBundle / ReadsToTranscripts / FastaToDeBruijn+DeBruijnGraph / QuantifyGraph + 分区器），CLI 与原版二进制同名同参；每阶段输出与原版对拍，全链路（inchworm.fa → c*.graph.out/.reads）可跑通且中间文件格式逐字段兼容。
+**Goal:** 实现 ohoutrans-chrysalis crate：六个子阶段的完整移植（GraphFromFasta 焊接聚类 / BubbleUpClustering / CreateIwormFastaBundle / ReadsToTranscripts / FastaToDeBruijn+DeBruijnGraph / QuantifyGraph + 分区器），CLI 与原版二进制同名同参；每阶段输出与原版对拍，全链路（inchworm.fa → c*.graph.out/.reads）可跑通且中间文件格式逐字段兼容。
 
-**Architecture:** 镜像 `Chrysalis/analysis/*` + `Inchworm/src/{FastaToDeBruijn,DeBruijnGraph}`（后者物理在 Inchworm，按 spec 放 trinity-inchworm crate 的 debruijn.rs，由 chrysalis 编排调用）。排序责任在管线（原版 shell sort）——本阶段提供库内等价排序（weld 图 total 降序；readsToComponents 三键）。逐位复刻原版怪癖（清单见下）。
+**Architecture:** 镜像 `Chrysalis/analysis/*` + `Inchworm/src/{FastaToDeBruijn,DeBruijnGraph}`（后者物理在 Inchworm，按 spec 放 ohoutrans-inchworm crate 的 debruijn.rs，由 chrysalis 编排调用）。排序责任在管线（原版 shell sort）——本阶段提供库内等价排序（weld 图 total 降序；readsToComponents 三键）。逐位复刻原版怪癖（清单见下）。
 
 **Tech Stack:** 既有 workspace。Oracle：已编译原版 Chrysalis/bin 六个二进制 + Inchworm/bin/FastaToDeBruijn。
 
@@ -54,10 +54,10 @@ inchworm.fa.min100 → [GraphFromFasta] → welds_graph.txt
 ## 文件结构
 
 ```
-crates/trinity-common/src/cli.rs        # ★ T0: 从 kmer/inchworm 两份手写解析器抽取的共享模块
-crates/trinity-inchworm/src/debruijn.rs # T5: DeBruijnGraph + toChrysalisFormat（原版物理位置）
-crates/trinity-chrysalis/
-├── Cargo.toml                          # trinity-common, trinity-inchworm, rayon, rustc-hash
+crates/ohoutrans-common/src/cli.rs        # ★ T0: 从 kmer/inchworm 两份手写解析器抽取的共享模块
+crates/ohoutrans-inchworm/src/debruijn.rs # T5: DeBruijnGraph + toChrysalisFormat（原版物理位置）
+crates/ohoutrans-chrysalis/
+├── Cargo.toml                          # ohoutrans-common, ohoutrans-inchworm, rayon, rustc-hash
 └── src/
     ├── lib.rs
     ├── kmer_align.rs                   # T1: KmerAlignCore（12-mer CSR 倒排索引）
@@ -69,15 +69,15 @@ crates/trinity-chrysalis/
     ├── reads_to_transcripts.rs         # T4: k-mer 投票
     ├── quantify.rs                     # T6: QuantifyGraph
     ├── partition.rs                    # T6: Cbin 分区 + listing
-    └── bin/trinity-chrysalis.rs        # T7: 六子命令 CLI
+    └── bin/ohoutrans-chrysalis.rs        # T7: 六子命令 CLI
 xtask/src/main.rs                       # T7: xcheck-chrysalis
 fixtures/p3/                            # oracle 产物
-docs/porting-map.md / benchmarks.md     # T8
+docs/implementation-map.md / benchmarks.md     # T8
 ```
 
 ### 任务划分（每任务一个实现者 + spec/质量双审）
 
-- **T0** CLI 解析器抽取（trinity-common/src/cli.rs；kmer/inchworm 两个 bin 改用；纯机械）
+- **T0** CLI 解析器抽取（ohoutrans-common/src/cli.rs；kmer/inchworm 两个 bin 改用；纯机械）
 - **T1** 基础层：dna_vector（读入/流式/revcomp/per_id/encapsulates/IsSimple/熵）+ KmerAlignCore（CSR）+ NonRedKmerTable
 - **T2** GraphFromFasta（最重：Phase1 候选 weldmer → 计数 → Phase2 验证建边 → report + `sort_weld_graph` 库函数）
 - **T3** BubbleUpClustering + CreateIwormFastaBundle（COMPONENT 读写闭环）

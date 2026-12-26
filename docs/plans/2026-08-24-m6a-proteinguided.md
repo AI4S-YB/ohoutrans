@@ -25,8 +25,8 @@
 ## 文件结构
 
 ```
-crates/trinity-butterfly/src/protein_extend.rs   # 新建: 密码子翻译 + 读框映射 + 引导走图
-crates/trinity-butterfly/src/lib.rs              # +1 行 mod
+crates/ohoutrans-butterfly/src/protein_extend.rs   # 新建: 密码子翻译 + 读框映射 + 引导走图
+crates/ohoutrans-butterfly/src/lib.rs              # +1 行 mod
 crates/trinity-cli/src/protein_guided.rs         # 新建: DIAMOND 接线 + 模板/缺口 + stage 编排
 crates/trinity-cli/src/lib.rs                    # +1 行 mod
 crates/trinity-cli/src/args.rs                   # --protein-guided / --protein-db
@@ -48,9 +48,9 @@ HSP 坐标全部 1-based inclusive；`plus = qframe > 0`。绝对查询坐标允
 
 ---
 
-### Task 1: 最小翻译器（trinity-butterfly/protein_extend.rs）
+### Task 1: 最小翻译器（ohoutrans-butterfly/protein_extend.rs）
 
-**Files:** Create `crates/trinity-butterfly/src/protein_extend.rs`; Modify `crates/trinity-butterfly/src/lib.rs`
+**Files:** Create `crates/ohoutrans-butterfly/src/protein_extend.rs`; Modify `crates/ohoutrans-butterfly/src/lib.rs`
 
 - [x] **Step 1: 写失败测试**
 
@@ -78,7 +78,7 @@ mod tests {
 
 - [x] **Step 2: 跑测试确认失败**
 
-Run: `cargo test -p trinity-butterfly protein_extend`
+Run: `cargo test -p ohoutrans-butterfly protein_extend`
 Expected: FAIL（函数未定义，编译错误）
 
 - [x] **Step 3: 最小实现**
@@ -133,7 +133,7 @@ pub fn revcomp(s: &[u8]) -> Vec<u8> {
 }
 ```
 
-`crates/trinity-butterfly/src/lib.rs` 加一行（与现有 mod 声明并列）：
+`crates/ohoutrans-butterfly/src/lib.rs` 加一行（与现有 mod 声明并列）：
 
 ```rust
 pub mod protein_extend;
@@ -141,7 +141,7 @@ pub mod protein_extend;
 
 - [x] **Step 4: 跑测试确认通过**
 
-Run: `cargo test -p trinity-butterfly protein_extend`
+Run: `cargo test -p ohoutrans-butterfly protein_extend`
 Expected: PASS (2 tests)
 
 > **执行偏差（2026-08-24）:** 计划草稿里的密码子表本身有错（ATG 落 `_=>X`、TAA→Q 等）——
@@ -152,7 +152,7 @@ Expected: PASS (2 tests)
 - [x] **Step 5: Commit（冻结期间跳过）**
 
 ```bash
-git add crates/trinity-butterfly/src/protein_extend.rs crates/trinity-butterfly/src/lib.rs
+git add crates/ohoutrans-butterfly/src/protein_extend.rs crates/ohoutrans-butterfly/src/lib.rs
 git commit -m "feat(butterfly): M6a 密码子翻译器 + revcomp"
 ```
 
@@ -160,7 +160,7 @@ git commit -m "feat(butterfly): M6a 密码子翻译器 + revcomp"
 
 ### Task 2: 读框坐标映射（同文件）
 
-**Files:** Modify `crates/trinity-butterfly/src/protein_extend.rs`
+**Files:** Modify `crates/ohoutrans-butterfly/src/protein_extend.rs`
 
 - [x] **Step 1: 写失败测试**
 
@@ -203,7 +203,7 @@ git commit -m "feat(butterfly): M6a 密码子翻译器 + revcomp"
 
 - [x] **Step 2: 跑测试确认失败**
 
-Run: `cargo test -p trinity-butterfly protein_extend`
+Run: `cargo test -p ohoutrans-butterfly protein_extend`
 Expected: FAIL（AnchorHsp 未定义）
 
 - [x] **Step 3: 实现**
@@ -266,7 +266,7 @@ impl AnchorHsp {
 
 - [x] **Step 4: 跑测试确认通过**
 
-Run: `cargo test -p trinity-butterfly protein_extend`
+Run: `cargo test -p ohoutrans-butterfly protein_extend`
 Expected: PASS (5 tests)
 
 > **执行偏差（2026-08-24）:** 计划测试里 `window_of_frontier(5)` 期望 `(3,5)` 是错的
@@ -276,7 +276,7 @@ Expected: PASS (5 tests)
 - [x] **Step 5: Commit（冻结期间跳过）**
 
 ```bash
-git add crates/trinity-butterfly/src/protein_extend.rs
+git add crates/ohoutrans-butterfly/src/protein_extend.rs
 git commit -m "feat(butterfly): M6a HSP 读框窗口映射"
 ```
 
@@ -284,7 +284,7 @@ git commit -m "feat(butterfly): M6a HSP 读框窗口映射"
 
 ### Task 3: 引导走图 extend_transcript（同文件）
 
-**Files:** Modify `crates/trinity-butterfly/src/protein_extend.rs`（引用同 crate 的 `crate::graph::{DiGraph, SeqVertex, SimpleEdge}`，无需改 pub）
+**Files:** Modify `crates/ohoutrans-butterfly/src/protein_extend.rs`（引用同 crate 的 `crate::graph::{DiGraph, SeqVertex, SimpleEdge}`，无需改 pub）
 
 - [x] **Step 1: 写失败测试**
 
@@ -369,7 +369,7 @@ git commit -m "feat(butterfly): M6a HSP 读框窗口映射"
 
 - [x] **Step 2: 跑测试确认失败**
 
-Run: `cargo test -p trinity-butterfly protein_extend`
+Run: `cargo test -p ohoutrans-butterfly protein_extend`
 Expected: FAIL（extend_transcript/Direction 未定义）
 
 - [x] **Step 3: 实现**
@@ -560,7 +560,7 @@ fn dfs_codon_paths(
 
 - [x] **Step 4: 跑测试确认通过**
 
-Run: `cargo test -p trinity-butterfly protein_extend`
+Run: `cargo test -p ohoutrans-butterfly protein_extend`
 Expected: PASS (10 tests)
 
 调试提示: `guided_walk_overrides_weight_on_codon_match` 若失败——核对窗口对齐（6nt 转录本 + qs=1 → 窗口 [7,9]，`(7−1)%3==0` ✓）、主干/分支碱基提取（右行取名字末字符）、评分（匹配 3.0/失配 0.1 乘 min 边权）。
@@ -573,13 +573,13 @@ Expected: PASS (10 tests)
 
 - [x] **Step 5: clippy**
 
-Run: `cargo clippy -p trinity-butterfly --tests`
+Run: `cargo clippy -p ohoutrans-butterfly --tests`
 Expected: 无 warning
 
 - [x] **Step 6: Commit（冻结期间跳过）**
 
 ```bash
-git add crates/trinity-butterfly/src/protein_extend.rs
+git add crates/ohoutrans-butterfly/src/protein_extend.rs
 git commit -m "feat(butterfly): M6a 引导走图 extend_transcript"
 ```
 
@@ -639,7 +639,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use trinity_common::error::CommonError;
+use ohoutrans_common::error::CommonError;
 
 /// DIAMOND 可执行文件（env `TRINITY_DIAMOND` 可覆盖）。
 fn diamond_bin() -> &'static str {
@@ -1027,7 +1027,7 @@ Expected: FAIL (0 passed)
     }
 ```
 
-构造器 `Ok(TrinityArgs { ... })` 末尾加 `protein_guided, protein_db,`。
+构造器 `Ok(OhoutransArgs { ... })` 末尾加 `protein_guided, protein_db,`。
 
 - [x] **Step 4: 跑 args 测试确认通过**
 
@@ -1037,8 +1037,8 @@ Expected: PASS (2 tests)
 - [x] **Step 5: 实现 stage 主体（protein_guided.rs 追加）**
 
 ```rust
-use trinity_butterfly::graph_io::build_new_graph_use_kmers;
-use trinity_butterfly::protein_extend::{extend_transcript, AnchorHsp, Direction};
+use ohoutrans_butterfly::graph_io::build_new_graph_use_kmers;
+use ohoutrans_butterfly::protein_extend::{extend_transcript, AnchorHsp, Direction};
 
 /// 延长后验收门槛: 新 bitscore 须超旧值 × (1 + 该系数)。
 const ACCEPT_MARGIN: f64 = 0.05;
@@ -1047,7 +1047,7 @@ const ACCEPT_MARGIN: f64 = 0.05;
 /// 逐组件改写 `<base>.graph.allProbPaths.fasta`（原件备份 `.orig`, 一次性）。
 pub fn run_protein_guided(
     listing: &[(u64, PathBuf)],
-    args: &crate::args::TrinityArgs,
+    args: &crate::args::OhoutransArgs,
     outdir: &Path,
 ) -> Result<(), CommonError> {
     use crate::checkpoint::checkpoint_exists;
@@ -1248,10 +1248,10 @@ fn parse_fasta_pairs(text: &str) -> Vec<(String, String)> {
 
 - [x] **Step 7: 编译 + 全量测试 + lint**
 
-Run: `cargo test -p trinity-cli && cargo test -p trinity-butterfly`
+Run: `cargo test -p trinity-cli && cargo test -p ohoutrans-butterfly`
 Expected: 全 PASS（旗标 off 不进新分支, 现有测试零回归）
 
-Run: `cargo clippy -p trinity-cli -p trinity-butterfly --tests && cargo fmt -p trinity-cli -p trinity-butterfly`
+Run: `cargo clippy -p trinity-cli -p ohoutrans-butterfly --tests && cargo fmt -p trinity-cli -p ohoutrans-butterfly`
 Expected: 干净
 
 > **执行记录（2026-08-24）:** 双审通过后按质量审查修 7 项——组件 fasta 原子改写
@@ -1285,7 +1285,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use trinity_cli::args::parse_args;
-use trinity_cli::orchestrate::run_trinity;
+use trinity_cli::orchestrate::run_ohoutrans;
 
 fn tmpdir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("trinity-cli-pg-{}-{}", tag, std::process::id()));
@@ -1410,7 +1410,7 @@ fn protein_guided_e2e_extends_low_coverage_gap() {
 
     // ---- off: vanilla ----
     let out_off = dir.join("trinity_off");
-    let f_off = run_trinity(&parse_args(&base_args(&r1, &r2, &out_off)).unwrap()).unwrap();
+    let f_off = run_ohoutrans(&parse_args(&base_args(&r1, &r2, &out_off)).unwrap()).unwrap();
     let off_max = max_len(&f_off);
 
     // ---- on ----
@@ -1419,7 +1419,7 @@ fn protein_guided_e2e_extends_low_coverage_gap() {
     argv.push("--protein-guided".into());
     argv.push("--protein-db".into());
     argv.push(pdb.display().to_string());
-    let f_on = run_trinity(&parse_args(&argv).unwrap()).unwrap();
+    let f_on = run_ohoutrans(&parse_args(&argv).unwrap()).unwrap();
     let on_max = max_len(&f_on);
 
     assert!(out_on.join(".protein_guided.ok").exists());

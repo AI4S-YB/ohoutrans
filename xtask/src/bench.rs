@@ -389,7 +389,7 @@ pub fn run(argv: &[String]) -> i32 {
         }
     }
     if tag.is_empty() || reads.is_empty() || reff.is_empty() {
-        eprintln!("用法: cargo xtask bench --tag <名> --reads <L.fq.gz,R.fq.gz> --ref <ref.fa> [-- <trinity-cli 参数...>]");
+        eprintln!("用法: cargo xtask bench --tag <名> --reads <L.fq.gz,R.fq.gz> --ref <ref.fa> [-- <ohoutrans 参数...>]");
         return 2;
     }
     if junc_ref.is_empty() != genome.is_empty() {
@@ -412,9 +412,9 @@ pub fn run(argv: &[String]) -> i32 {
         passthrough.push("8G".into());
     }
     // 键与缓存
-    let bin_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/release/trinity-cli");
+    let bin_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/release/ohoutrans");
     if !std::path::Path::new(bin_path).exists() {
-        eprintln!("Error: 未找到 {bin_path} —— 先 cargo build --release -p trinity-cli");
+        eprintln!("Error: 未找到 {bin_path} —— 先 cargo build --release -p ohoutrans");
         return 1;
     }
     let bin = std::fs::read(bin_path).unwrap_or_default();
@@ -425,7 +425,7 @@ pub fn run(argv: &[String]) -> i32 {
     let pt: Vec<&str> = passthrough.iter().map(|s| s.as_str()).collect();
     let key = cache_key(&pt, &rcontents, &bin);
     let dir = bench_root().join("cache").join(&key);
-    let final_fa = dir.join("out.Trinity.fasta");
+    let final_fa = dir.join("out.ohoutrans.fasta");
     let bin_path_s = std::path::PathBuf::from(bin_path);
     if !final_fa.exists() {
         let _ = std::fs::remove_dir_all(dir.join("out"));
@@ -443,7 +443,7 @@ pub fn run(argv: &[String]) -> i32 {
         cmd.args(&passthrough);
         let st = cmd
             .status()
-            .unwrap_or_else(|e| panic!("无法启动 trinity-cli: {e}"));
+            .unwrap_or_else(|e| panic!("无法启动 ohoutrans: {e}"));
         if !st.success() {
             eprintln!("组装失败 ({st})");
             return 1;

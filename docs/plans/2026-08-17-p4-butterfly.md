@@ -1,4 +1,4 @@
-# P4 trinity-butterfly — Trinity Rust 复刻实施计划
+# P4 ohoutrans-butterfly — Trinity Rust 复刻实施计划
 
 > **状态（2026-08-18）: 11/11 完成。** 验证门全过：build OK / 481 测试 0 失败 /
 > clippy -D warnings 干净 / fmt OK / xcheck-butterfly 3 PASS + 3 PASS-WARN（6 检查点）/
@@ -10,7 +10,7 @@
 > 丢弃之，黄金序列全覆盖（PASS-WARN）；c0/em 仅 header/输出顺序差（Java HashMap
 > 迭代序）。基准（docs/benchmarks.md）：c0 ~40×/RSS 1/27、c1/c2 ~2.5×/RSS 持平。
 
-**Goal:** 实现 trinity-butterfly crate：TransAssembly_allProbPaths（15,920 行 Java 上帝类）+ 内嵌 jaligner 的完整移植，按 9 层依赖链推进；每层用原版 jar 的 8 个 DOT 检查点与组件级 allProbPaths 输出对拍，最终在 fixtures/p3 的 Chrysalis 产物上端到端复现 Butterfly 的转录本输出。
+**Goal:** 实现 ohoutrans-butterfly crate：TransAssembly_allProbPaths（15,920 行 Java 上帝类）+ 内嵌 jaligner 的完整移植，按 9 层依赖链推进；每层用原版 jar 的 8 个 DOT 检查点与组件级 allProbPaths 输出对拍，最终在 fixtures/p3 的 Chrysalis 产物上端到端复现 Butterfly 的转录本输出。
 
 **Architecture:** 镜像式移植。图结构自研有向图（JUNG DirectedSparseGraph 语义：禁平行边、O(1) findEdge）；全部静态全局收进 `BflyContext`；f32 打分贯穿比对器；read 穿线递归保留（组件线程大栈）。Oracle：原版 Butterfly.jar（DOT 检查点 + 样本组件 allProbPaths）+ 小 Java driver 直调 jar 内 jaligner 类产黄金向量。
 
@@ -45,7 +45,7 @@ fixtures/p3/quantify 的 c0/c1/c2（.graph.out/.graph.reads 已有）+ 原版 ja
 ## 文件结构
 
 ```
-crates/trinity-butterfly/
+crates/ohoutrans-butterfly/
 ├── Cargo.toml
 └── src/
     ├── lib.rs
@@ -63,7 +63,7 @@ crates/trinity-butterfly/
     └── bin/butterfly.rs  # T10: CLI（原版参数面）
 fixtures/p4/              # DOT 检查点黄金 + jaligner 黄金 + 组件输出黄金
 xtask/src/main.rs         # T10: xcheck-butterfly
-docs/porting-map.md       # T11
+docs/implementation-map.md       # T11
 ```
 
 ### 任务划分（9 层依赖链 + 3 个支撑任务）

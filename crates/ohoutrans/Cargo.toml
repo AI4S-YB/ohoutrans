@@ -1,0 +1,21 @@
+[package]
+name = "ohoutrans"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ohoutrans-common = { path = "../ohoutrans-common" }
+ohoutrans-kmer = { path = "../ohoutrans-kmer" }
+ohoutrans-inchworm = { path = "../ohoutrans-inchworm" }
+ohoutrans-chrysalis = { path = "../ohoutrans-chrysalis" }
+ohoutrans-butterfly = { path = "../ohoutrans-butterfly" }
+rayon = { workspace = true }
+rustc-hash = { workspace = true }
+mimalloc = { workspace = true }
+# 与 mimalloc 0.1.52 锁定的同一 libmimalloc-sys 实例（选项号 = vendored
+# mimalloc v2 的 mi_option_purge_delay; 升级依赖须复核位次, 见 ohoutrans.rs）
+libmimalloc-sys = { version = "=0.1.49", features = ["extended"] }
+libc = "0.2"
+
+[dev-dependencies]
+flate2 = { workspace = true }

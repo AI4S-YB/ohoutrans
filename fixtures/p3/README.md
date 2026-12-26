@@ -10,7 +10,7 @@ sample_data（trinityrnaseq-Trinity-v2.15.2/sample_data/test_Trinity_Assembly）
 | `gff.iworm.fa` | 原版 `Inchworm/bin/inchworm --reads gff.reads.fa --run_inchworm -K 25 --DS --num_threads 4` 的 1287 contig 过 `filter_iworm_by_min_length_or_cov.pl iworm.fa 100 10`（219 条） | 原版二进制（inchworm 种子序非确定，**再生成会变**——本表为黄金向量，勿再生） |
 | `gff.welds.orig.txt` | 原版 `Chrysalis/bin/GraphFromFasta -i gff.iworm.fa -r gff.reads.fa -min_contig_length 200 -min_glue 2 -glue_factor 0.05 -min_iso_ratio 0.05 -t 1 -k 24 -kk 48`（Trinity:2180 实参形态；非 SS 无 `-strand`；**-t 1** 消除 OMP toasted 竞态） | 原版二进制 |
 
-对拍结论（`trinity-chrysalis/tests/gff_vs_original.rs`）：边多重集（(A,B) 有
+对拍结论（`ohoutrans-chrysalis/tests/gff_vs_original.rs`）：边多重集（(A,B) 有
 向对 + weldmers/total/min_len 全字段）**完全相等**（24 边）；行序差异在预期
 内（原版 report 用非稳定 sort + map 序，本库取确定性 (size, id, 插入序)，
 行序非下游契约——BubbleUpClustering 消费前先过 `sort -k9,9gr`）。
