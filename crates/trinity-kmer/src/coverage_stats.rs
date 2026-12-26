@@ -211,34 +211,257 @@ where
     K: RollingKey + Sync,
 {
     match split_fasta_line_records(reads_fa) {
-        Some(records) => Ok(records
-            .par_iter()
-            .filter_map(|(hdr_range, seq_range)| {
-                // 序列行集合 → 去空白 + 大写（镜像 FastaReader 的逐字符处理）
-                let mut seq: Vec<u8> = Vec::with_capacity(seq_range.len());
-                for &b in &reads_fa[seq_range.clone()] {
-                    if !b.is_ascii_whitespace() {
-                        seq.push(b.to_ascii_uppercase());
+        Some(records) => {
+            // 必须用 indexed map → Vec<Option<Row>> 直接收集；filter_map + collect
+            // 会触发 Rayon unindexed while_some/ListVecFolder 每任务小分配。
+            let rows: Vec<Option<CoverageStatsRow>> = records
+                .par_iter()
+                .map(|(hdr_range, seq_range)| -> Option<CoverageStatsRow> {
+                    // 序列行集合 → 去空白 + 大写（镜像 FastaReader 的逐字符处理）
+                    let mut seq: Vec<u8> = Vec::with_capacity(seq_range.len());
+                    for &b in &reads_fa[seq_range.clone()] {
+                        if !b.is_ascii_whitespace() {
+                            seq.push(b.to_ascii_uppercase());
+                        }
                     }
-                }
-                if seq.is_empty() {
-                    return None; // 空 seq 记录跳过（原版 continue）
-                }
-                let cov = kmer_coverage_vector_of::<K>(&seq, counts, k, ds);
-                // cpp median_coverage 按值传参——排序发生在副本上; mean/stDev 用**原序**向量
-                // （f32 累加对顺序敏感，先排序会改变 stdev 舍入，实测 3 ulp 差异）
-                let mut sorted = cov.clone();
-                let acc = fasta_accession(&reads_fa[hdr_range.clone()]);
-                Some(CoverageStatsRow {
-                    acc,
-                    median: median_cov(&mut sorted),
-                    mean: mean_f32(&cov),
-                    stdev: stdev_f32(&cov),
+                    if seq.is_empty() {
+                        return None; // 空 seq 记录跳过（原版 continue）
+                    }
+                    let cov = kmer_coverage_vector_of::<K>(&seq, counts, k, ds);
+                    // cpp median_coverage 按值传参——排序发生在副本上; mean/stDev 用**原序**向量
+                    // （f32 累加对顺序敏感，先排序会改变 stdev 舍入，实测 3 ulp 差异）
+                    let mut sorted = cov.clone();
+                    let acc = fasta_accession(&reads_fa[hdr_range.clone()]);
+                    Some(CoverageStatsRow {
+                        acc,
+                        median: median_cov(&mut sorted),
+                        mean: mean_f32(&cov),
+                        stdev: stdev_f32(&cov),
+                    })
                 })
-            })
-            .collect()),
+                .collect();
+            let mut out = Vec::with_capacity(rows.len());
+            out.extend(rows.into_iter().flatten());
+            Ok(out)
+        }
         None => coverage_stats_rows_serial_of::<K>(reads_fa, counts, k, ds),
     }
+}
+
+/// 紧凑 stats 行（diginorm 大样本路径）: 行元数据定长 40B + 名字字节统一放在
+/// [`CompactStatsRows`] 的名字缓冲（快路径直接引用输入 FASTA 字节，回落路径才拷入
+/// `owned_names` arena）。用于替代每 read 一棵 `String` 的 `CoverageStatsRow` 向量:
+/// 2000 万条 read × 独立小分配会让 mimalloc 64 KB 段打满 `vm.max_map_count`。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CompactStatsRow {
+    /// 文本往返后的 mean（parse_num(format_g6(mean_raw))）
+    pub mean: f64,
+    /// 文本往返后的 stdev
+    pub stdev: f64,
+    /// 名字在名字缓冲内的偏移/长度（长度必 < 4GB）
+    pub acc_off: usize,
+    pub acc_len: u32,
+    pub median: u32,
+    /// 原始 f32（排序 tie-break 重放 stats 行文本时需要 format_g6）
+    pub mean_raw: f32,
+    pub stdev_raw: f32,
+}
+
+impl CompactStatsRow {
+    /// 空 seq 记录占位（循环内跳过）: acc_off = usize::MAX 在正常行不可达。
+    const SENTINEL: CompactStatsRow = CompactStatsRow {
+        mean: 0.0,
+        stdev: 0.0,
+        acc_off: usize::MAX,
+        acc_len: 0,
+        median: 0,
+        mean_raw: 0.0,
+        stdev_raw: 0.0,
+    };
+}
+
+pub(crate) struct CompactStatsRows {
+    pub rows: Vec<CompactStatsRow>,
+    /// 仅回落路径（非 UTF-8 header / 串行错误语义路径）: 名字拷进 arena。
+    pub owned_names: Option<Vec<u8>>,
+}
+
+/// 单条 FASTA header 的 accession 字节区间（相对 `data` 的绝对 offset, len）。
+/// 语义 = `fasta_accession`: 剥可选 `>` 后按 ' '/'\t' 切的首个非空 token。
+/// 仅接受合法 UTF-8 header（非法 → None → 整个侧回落到 legacy 路径，保证
+/// `from_utf8_lossy` 的替换字符语义逐字一致）。
+fn fasta_accession_range(
+    data: &[u8],
+    hdr: &std::ops::Range<usize>,
+) -> Option<(usize, usize)> {
+    let raw = &data[hdr.clone()];
+    let (h, base) = match raw.strip_prefix(b">") {
+        Some(h) => (h, hdr.start + 1),
+        None => (raw, hdr.start),
+    };
+    std::str::from_utf8(h).ok()?;
+    let mut i = 0usize;
+    while i < h.len() {
+        let mut j = i;
+        while j < h.len() && h[j] != b' ' && h[j] != b'\t' {
+            j += 1;
+        }
+        if j > i {
+            return Some((base + i, j - i));
+        }
+        i += 1;
+    }
+    Some((base, 0))
+}
+
+/// legacy（String 行）→ 紧凑行: 名字拷进单一 arena。
+fn compact_rows_from_legacy(
+    legacy: Vec<CoverageStatsRow>,
+) -> Result<CompactStatsRows, CommonError> {
+    let mut arena = Vec::new();
+    let mut rows = Vec::with_capacity(legacy.len());
+    for r in legacy {
+        let mean = crate::fmt::parse_num(&crate::fmt::format_g6(r.mean));
+        let stdev = crate::fmt::parse_num(&crate::fmt::format_g6(r.stdev));
+        let acc_off = arena.len();
+        arena.extend_from_slice(r.acc.as_bytes());
+        let acc_len = u32::try_from(r.acc.len())
+            .map_err(|_| CommonError::FastaFormat("read name exceeds 4GB".to_string()))?;
+        rows.push(CompactStatsRow {
+            mean,
+            stdev,
+            acc_off,
+            acc_len,
+            median: r.median,
+            mean_raw: r.mean,
+            stdev_raw: r.stdev,
+        });
+    }
+    Ok(CompactStatsRows {
+        rows,
+        owned_names: Some(arena),
+    })
+}
+
+/// [`coverage_stats_rows_of`] 的紧凑版（diginorm 热路径）: 行数可达 2000 万级，
+/// 行元数据定长 + 名字引用输入字节（快路径零拷贝），并顺手完成 mean/stdev 的
+/// `format_g6 → parse_num` 文本往返（与原 stats TSV 落盘再读回数值一致）。
+/// 快路径遇到非 UTF-8 header 时整侧回落 legacy 路径，语义逐字保真。
+pub(crate) fn coverage_stats_rows_compact_of<K>(
+    reads_fa: &[u8],
+    counts: &FxHashMap<K, u32>,
+    k: usize,
+    ds: bool,
+) -> Result<CompactStatsRows, CommonError>
+where
+    K: RollingKey + Sync,
+{
+    match split_fasta_line_records(reads_fa) {
+        Some(records) => {
+            // 注意: 这里必须保持 **indexed** 并行迭代（par_iter().map(...).collect::<Vec<_>>()）。
+            // filter_map / Result-collect 会让 Rayon 走 unindexed collect（while_some +
+            // ListVecFolder）: 每个偷取拆分出的任务各分配一个 Vec + LinkedList 节点，
+            // 实测 2000 万 read 级会产生千万级小分配 → mimalloc 小页 64KB slice
+            // mprotect 拆 VMA，同样耗尽 vm.max_map_count。indexed map 直接写入
+            // 一个预分配连续 Vec（CollectConsumer），无 per-task 分配。
+            let bad_header = std::sync::atomic::AtomicBool::new(false);
+            let mut rows: Vec<CompactStatsRow> = records
+                .par_iter()
+                .map(|(hdr_range, seq_range)| -> CompactStatsRow {
+                    // 序列行集合 → 去空白 + 大写（镜像 FastaReader 的逐字符处理）
+                    let mut seq: Vec<u8> = Vec::with_capacity(seq_range.len());
+                    for &b in &reads_fa[seq_range.clone()] {
+                        if !b.is_ascii_whitespace() {
+                            seq.push(b.to_ascii_uppercase());
+                        }
+                    }
+                    if seq.is_empty() {
+                        return CompactStatsRow::SENTINEL; // 空 seq 记录跳过（原版 continue）
+                    }
+                    let (acc_off, acc_len) = match fasta_accession_range(reads_fa, hdr_range) {
+                        Some(v) => v,
+                        None => {
+                            bad_header.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return CompactStatsRow::SENTINEL;
+                        }
+                    };
+                    let Ok(acc_len) = u32::try_from(acc_len) else {
+                        bad_header.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return CompactStatsRow::SENTINEL;
+                    };
+                    let cov = kmer_coverage_vector_of::<K>(&seq, counts, k, ds);
+                    // cpp median_coverage 按值传参——排序发生在副本上; mean/stDev 用**原序**向量
+                    let mut sorted = cov.clone();
+                    let median = median_cov(&mut sorted);
+                    let mean_raw = mean_f32(&cov);
+                    let stdev_raw = stdev_f32(&cov);
+                    let mean = crate::fmt::parse_num(&crate::fmt::format_g6(mean_raw));
+                    let stdev = crate::fmt::parse_num(&crate::fmt::format_g6(stdev_raw));
+                    CompactStatsRow {
+                        mean,
+                        stdev,
+                        acc_off,
+                        acc_len,
+                        median,
+                        mean_raw,
+                        stdev_raw,
+                    }
+                })
+                .collect();
+            if bad_header.load(std::sync::atomic::Ordering::Relaxed) {
+                return compact_rows_from_legacy(coverage_stats_rows_of::<K>(
+                    reads_fa, counts, k, ds,
+                )?);
+            }
+            // 原地剔除空 seq 哨兵行（不分配）。
+            rows.retain(|r| r.acc_off != usize::MAX);
+            Ok(CompactStatsRows {
+                rows,
+                owned_names: None,
+            })
+        }
+        None => compact_rows_from_legacy(coverage_stats_rows_of::<K>(reads_fa, counts, k, ds)?),
+    }
+}
+
+/// 按原 `stats_lines + par_sort_by(acc, 整行字节)` 的顺序原地并行排序。
+pub(crate) fn sort_compact_stats_rows(rows: &mut [CompactStatsRow], names: &[u8]) {
+    rows.par_sort_by(|a, b| cmp_compact_stats_row(a, b, names));
+}
+
+/// 排序比较器: 先比 acc 字节; 相等时比 stats 行文本尾部（acc 相等 → 比较
+/// `\t{median}\t{g6 mean}\t{g6 stdev}\tthread:0` 的字节序, 镜像整行 tie-break）。
+/// 相同数值的早期路径避免 format_g6 分配（绝大多数比较在 acc 字节处已决出）。
+fn cmp_compact_stats_row(
+    a: &CompactStatsRow,
+    b: &CompactStatsRow,
+    names: &[u8],
+) -> std::cmp::Ordering {
+    let aa = &names[a.acc_off..a.acc_off + a.acc_len as usize];
+    let bb = &names[b.acc_off..b.acc_off + b.acc_len as usize];
+    let ord = aa.cmp(bb);
+    if ord != std::cmp::Ordering::Equal {
+        return ord;
+    }
+    if a.median == b.median
+        && a.mean_raw.to_bits() == b.mean_raw.to_bits()
+        && a.stdev_raw.to_bits() == b.stdev_raw.to_bits()
+    {
+        return std::cmp::Ordering::Equal;
+    }
+    let a_tail = format!(
+        "\t{}\t{}\t{}\tthread:0",
+        a.median,
+        crate::fmt::format_g6(a.mean_raw),
+        crate::fmt::format_g6(a.stdev_raw)
+    );
+    let b_tail = format!(
+        "\t{}\t{}\t{}\tthread:0",
+        b.median,
+        crate::fmt::format_g6(b.mean_raw),
+        crate::fmt::format_g6(b.stdev_raw)
+    );
+    a_tail.as_bytes().cmp(b_tail.as_bytes())
 }
 
 /// FastaReader 语义的字节级行切分: 返回每记录 (header 行 Range, 序列行拼接 Range)。
@@ -562,6 +785,69 @@ mod tests {
         let ser = coverage_stats_rows_serial(reads, &m, 25, false).unwrap();
         assert_eq!(par, ser);
         assert_eq!(par.len(), 1);
+    }
+
+    /// 紧凑路径（diginorm 热路径）与 legacy String 行逐字段一致:
+    /// acc 字节、median、原始 mean/stdev 位模式、文本往返后的 mean/stdev 位模式。
+    fn assert_compact_matches_legacy(reads: &[u8], m: &CountMap, k: usize, ds: bool) {
+        let legacy = coverage_stats_rows(reads, m, k, ds).unwrap();
+        let compact = coverage_stats_rows_compact_of::<KmerId>(reads, m, k, ds).unwrap();
+        let names: &[u8] = compact.owned_names.as_deref().unwrap_or(reads);
+        assert_eq!(compact.rows.len(), legacy.len());
+        for (l, c) in legacy.iter().zip(&compact.rows) {
+            let acc = &names[c.acc_off..c.acc_off + c.acc_len as usize];
+            assert_eq!(String::from_utf8_lossy(acc), l.acc);
+            assert_eq!(c.median, l.median);
+            assert_eq!(c.mean_raw.to_bits(), l.mean.to_bits());
+            assert_eq!(c.stdev_raw.to_bits(), l.stdev.to_bits());
+            let em = crate::fmt::parse_num(&crate::fmt::format_g6(l.mean));
+            let es = crate::fmt::parse_num(&crate::fmt::format_g6(l.stdev));
+            assert_eq!(c.mean.to_bits(), em.to_bits());
+            assert_eq!(c.stdev.to_bits(), es.to_bits());
+        }
+    }
+
+    #[test]
+    fn compact_rows_match_legacy_fast_path() {
+        let mut m: CountMap = Default::default();
+        m.insert(key("ACGTACGTACGTACGTACGTACGTA"), 7);
+        m.insert(key("TTTTGGGGCCCCAAAATTTTGGGGC"), 9);
+        let reads = b">a desc\nACGTacgt\nacgt\n\n>b\nTTTTGGGGCCCCAAAATTTTGGGGCTTT\r\n\
+                     >  lead_space\nACGTACGTACGTACGTACGTACGTACG\n\
+                     >d\r\nAC GT\tACGT ACGT ACGT ACGT acgt\n\
+                     >e\n>f\nACG\n\
+                     >g\nacgtacgtacgtacgtacgtacgt\n";
+        let compact = coverage_stats_rows_compact_of::<KmerId>(reads, &m, 25, false).unwrap();
+        assert!(compact.owned_names.is_none(), "合法 UTF-8 header 应走零拷贝快路径");
+        assert_compact_matches_legacy(reads, &m, 25, false);
+    }
+
+    #[test]
+    fn compact_rows_fallback_on_invalid_utf8_header() {
+        let m: CountMap = Default::default();
+        let reads = b">ok\nACGTACGTACGTACGTACGTACGTACG\n>\xffbad\nACGTACGTACGTACGTACGTACGTACG\n";
+        let compact = coverage_stats_rows_compact_of::<KmerId>(reads, &m, 25, false).unwrap();
+        assert!(compact.owned_names.is_some(), "非 UTF-8 header 应回落 legacy 并拷入 arena");
+        assert_compact_matches_legacy(reads, &m, 25, false);
+    }
+
+    #[test]
+    fn compact_rows_error_matches_legacy() {
+        let m: CountMap = Default::default();
+        for bad in [
+            b"notafasta\nACGT\n".as_slice(),
+            b"\n\nnotafasta\n".as_slice(),
+        ] {
+            let e1 = coverage_stats_rows(bad, &m, 25, false)
+                .err()
+                .unwrap()
+                .to_string();
+            let e2 = coverage_stats_rows_compact_of::<KmerId>(bad, &m, 25, false)
+                .err()
+                .unwrap()
+                .to_string();
+            assert_eq!(e1, e2);
+        }
     }
 }#[cfg(test)]
 fn coverage_stats_rows_serial(

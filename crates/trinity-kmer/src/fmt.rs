@@ -63,6 +63,19 @@ fn strip_trailing_zeros(s: &mut String) {
     }
 }
 
+/// stats 文本数值往返解析（DelimParser 语义）: "nan"/"-nan"/"-0" 等文本 Rust f64
+/// parse 均接受; 数值语义与 perl 数值化一致（NaN 比较恒 false、-0 == 0）——除符号:
+/// perl 数值化丢弃 -0 的符号（`"-0"+0 == 0`），Rust parse 保号 → 此处归一为 +0，
+/// 否则 merge 的 %.1f 会打出 "-0.0" 而原版是 "0.0"（oracle 实测，pair4 短 read）。
+pub(crate) fn parse_num(s: &str) -> f64 {
+    let v: f64 = s.parse().unwrap_or(f64::NAN);
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

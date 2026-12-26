@@ -34,26 +34,73 @@ fn read_type_mismatch(found: char, expected: ReadType) -> CommonError {
     ))
 }
 
-/// seqtk.c:201-290 update_read_name_for_Trinity 的逐字镜像。
-///
-/// 返回 Err 对应原版 exit(2)（管线级致命）。与 C 的差异:
-/// - C 对长度 0/1 的名读 `name[-1]`（未定义行为）; 这里的 `len >= 2` 守卫是安全化，
-///   短名直接落入 comment/兜底分支——与 C 的实际常见路径（越界字节恰为 '/' 且尾字符
-///   为 '1'/'2' 才会分叉）行为一致。
-/// - C 就地改 `name_copy[1000]`（名字 ≥ 1000 字节会溢出栈缓冲）; 这里返回新 String。
-pub fn update_read_name_for_trinity(
-    name: &str,
+/// 规范化后的 read 名（借自 header，零分配）:
+/// - 旧式 `/1`|`/2` 且类型一致 → 原名原样;
+/// - 其余情形（含 `_forward`/`_reverse` 截断、新式 comment、兜底）→ `base + "/" + digit`。
+enum NormalizedName<'a> {
+    AsIs(&'a str),
+    Suffixed(&'a str, u8),
+}
+
+impl NormalizedName<'_> {
+    fn len(&self) -> usize {
+        match self {
+            NormalizedName::AsIs(s) => s.len(),
+            NormalizedName::Suffixed(base, _) => base.len() + 2,
+        }
+    }
+
+    /// 写入恰好 `self.len()` 字节的目标切片。
+    fn write_into(&self, dst: &mut [u8]) {
+        debug_assert_eq!(dst.len(), self.len());
+        match self {
+            NormalizedName::AsIs(s) => dst.copy_from_slice(s.as_bytes()),
+            NormalizedName::Suffixed(base, digit) => {
+                let b = base.as_bytes();
+                dst[..b.len()].copy_from_slice(b);
+                dst[b.len()] = b'/';
+                dst[b.len() + 1] = *digit;
+            }
+        }
+    }
+
+    fn push_to(&self, out: &mut Vec<u8>) {
+        match self {
+            NormalizedName::AsIs(s) => out.extend_from_slice(s.as_bytes()),
+            NormalizedName::Suffixed(base, digit) => {
+                out.extend_from_slice(base.as_bytes());
+                out.push(b'/');
+                out.push(*digit);
+            }
+        }
+    }
+
+    fn into_string(self) -> String {
+        match self {
+            NormalizedName::AsIs(s) => s.to_string(),
+            NormalizedName::Suffixed(base, digit) => {
+                let mut s = String::with_capacity(base.len() + 2);
+                s.push_str(base);
+                s.push('/');
+                s.push(digit as char);
+                s
+            }
+        }
+    }
+}
+
+/// seqtk.c:201-290 update_read_name_for_Trinity 的零分配主体
+/// （[`update_read_name_for_trinity`] 与 fq→fa 并行路径共用，保证语义单一来源）。
+fn normalize_name<'a>(
+    name: &'a str,
     comment: Option<&str>,
     read_type: ReadType,
-) -> Result<String, CommonError> {
+) -> Result<NormalizedName<'a>, CommonError> {
     // seqtk.c:209-219: strstr 找 "_forward"（优先）/"_reverse" 的首次出现（任意位置），
     // 找到即把 name_len 截到该处。found != NULL 时规则 2/3 一律跳过。
-    let mut name = name.to_string();
-    let truncated = if let Some(pos) = name.find("_forward").or_else(|| name.find("_reverse")) {
-        name.truncate(pos);
-        true
-    } else {
-        false
+    let (base, truncated) = match name.find("_forward").or_else(|| name.find("_reverse")) {
+        Some(pos) => (&name[..pos], true),
+        None => (name, false),
     };
 
     // seqtk.c:222-235 旧式: 倒数第二字符 '/' 且末字符 '1'|'2' → 校验后原样返回。
@@ -70,7 +117,7 @@ pub fn update_read_name_for_trinity(
             if found != read_type {
                 return Err(read_type_mismatch(last as char, read_type));
             }
-            return Ok(name);
+            return Ok(NormalizedName::AsIs(name));
         }
     }
 
@@ -88,14 +135,32 @@ pub fn update_read_name_for_trinity(
                 if found != read_type {
                     return Err(read_type_mismatch(cb[0] as char, read_type));
                 }
-                return Ok(format!("{name}/{}", cb[0] as char));
+                return Ok(NormalizedName::Suffixed(name, cb[0]));
             }
         }
     }
 
     // seqtk.c:276-284 兜底: 追加期望的 "/1"|"/2"（截断过的名也走这里）。
     // 注意是数字字符 '1'|'2'（b'0' + 判别值），不是判别值本身。
-    Ok(format!("{name}/{}", char::from(b'0' + read_type as u8)))
+    Ok(NormalizedName::Suffixed(
+        base,
+        b'0' + read_type as u8,
+    ))
+}
+
+/// seqtk.c:201-290 update_read_name_for_Trinity 的逐字镜像。
+///
+/// 返回 Err 对应原版 exit(2)（管线级致命）。与 C 的差异:
+/// - C 对长度 0/1 的名读 `name[-1]`（未定义行为）; 这里的 `len >= 2` 守卫是安全化，
+///   短名直接落入 comment/兜底分支——与 C 的实际常见路径（越界字节恰为 '/' 且尾字符
+///   为 '1'/'2' 才会分叉）行为一致。
+/// - C 就地改 `name_copy[1000]`（名字 ≥ 1000 字节会溢出栈缓冲）; 这里返回新 String。
+pub fn update_read_name_for_trinity(
+    name: &str,
+    comment: Option<&str>,
+    read_type: ReadType,
+) -> Result<String, CommonError> {
+    Ok(normalize_name(name, comment, read_type)?.into_string())
 }
 
 /// seqtk.c:163-172 comp_tab 逐字镜像: A<->T、C<->G、U->A/a，大小写保留，
@@ -117,11 +182,19 @@ const COMP_TAB: [u8; 128] = [
 
 /// seqtk.c:538-551（flag&4）反向互补: 大小写保留（oracle 实测 ACGTacgt → acgtACGT）。
 /// 字节 >= 0x80 原版以 signed char 负下标读表（UB），此处按原样保留。
+/// 写入既有目标切片（与 seq 等长）——避免每条 read 一次临时 Vec 分配。
+fn revcomp_into(seq: &[u8], dst: &mut [u8]) {
+    debug_assert_eq!(seq.len(), dst.len());
+    for (d, &b) in dst.iter_mut().zip(seq.iter().rev()) {
+        *d = if b < 128 { COMP_TAB[b as usize] } else { b };
+    }
+}
+
+#[cfg(test)]
 fn revcomp_seq(seq: &[u8]) -> Vec<u8> {
-    seq.iter()
-        .rev()
-        .map(|&b| if b < 128 { COMP_TAB[b as usize] } else { b })
-        .collect()
+    let mut out = vec![0u8; seq.len()];
+    revcomp_into(seq, &mut out);
+    out
 }
 
 /// kseq.h:111-113/182-183: name = header 到首个空白为止，其余为 comment（无分隔符则
@@ -165,13 +238,15 @@ pub fn fq_records_to_fa(
     while let Some(rec) = reader.next_record()? {
         n_seqs += 1;
         let (name, comment) = split_name_comment(&rec.header);
-        let new_name = update_read_name_for_trinity(name, comment, read_type)?;
+        let new_name = normalize_name(name, comment, read_type)?;
         out.reserve(new_name.len() + rec.sequence.len() + 3);
         out.push(b'>');
-        out.extend_from_slice(new_name.as_bytes());
+        new_name.push_to(&mut out);
         out.push(b'\n');
         if revcomp {
-            out.extend_from_slice(&revcomp_seq(rec.sequence.as_bytes()));
+            let start = out.len();
+            out.resize(start + rec.sequence.len(), 0);
+            revcomp_into(rec.sequence.as_bytes(), &mut out[start..]);
         } else {
             out.extend_from_slice(rec.sequence.as_bytes());
         }
@@ -186,13 +261,30 @@ pub fn fq_records_to_fa(
     Ok(out)
 }
 
-/// 并行快路径: 字节级定位各记录的 (header 行, seq 行) 内容区间 → rayon 逐记录
-/// 名字规范化 + fa 渲染 → 按序拼接。返回 None = 输入非良构（调用方回落串行）。
-/// 良构判定逐条镜像 FastqReader: 记录边界跳空行; 记录内空行/非 '@'/非 '+'/
-/// seq-qual 长度不符/非 UTF-8 → None; 名字规范化 Err 也回落（错误逐字）。
+/// 并行填充块大小（记录数/块）: 固定小批块把输出切成安全的不相交 `&mut [u8]`
+/// 分片, 避免逐 read 收集 `Vec<u8>`。
+const FQ_FA_BLOCK_RECORDS: usize = 4096;
+
+/// 并行快路径: 字节级定位各记录的 (header 行, seq 行) 内容区间 + 每条输出长度
+/// （首遍串行/校验）→ **单块**预分配完整输出 → 按固定记录数切块并行写入。
+///
+/// 旧实现逐 read `Vec<u8>` 再 `collect` 后拼接: 2000 万条 read 同时存活 2000 万
+/// 个小 buffer, mimalloc 每个 64 KB 段占一个 VMA, 会把 `vm.max_map_count`
+/// (默认 65530) 耗尽并让后续 `mmap` 返回 ENOMEM（用户实测 strace 定位）。
+/// 这里输出只分配一次、无 per-read 堆分配; 块边界由累计输出长度精确切分。
+///
+/// 返回 None = 输入非良构（调用方回落串行）。良构判定逐条镜像 FastqReader:
+/// 记录边界跳空行; 记录内空行/非 '@'/非 '+'/seq-qual 长度不符/非 UTF-8 → None;
+/// 名字规范化 Err 也回落（错误逐字）。
 fn fq_records_to_fa_par(input: &[u8], read_type: ReadType, revcomp: bool) -> Option<Vec<u8>> {
     use rayon::prelude::*;
-    let mut spans: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> = Vec::new();
+    struct Span {
+        header: std::ops::Range<usize>,
+        seq: std::ops::Range<usize>,
+        out_len: usize,
+    }
+    let mut spans: Vec<Span> = Vec::new();
+    let mut total = 0usize;
     let mut pos = 0usize;
     while pos < input.len() {
         // 记录边界: 跳过空行（trim_end \n\r 后为空——next_nonempty_line(at_record_start) 语义）
@@ -223,41 +315,60 @@ fn fq_records_to_fa_par(input: &[u8], read_type: ReadType, revcomp: bool) -> Opt
         std::str::from_utf8(&input[qs..qe]).ok()?;
         let (name, comment) = split_name_comment(header);
         // 名字规范化 Err → 回落串行（错误逐字）
-        if update_read_name_for_trinity(name, comment, read_type).is_err() {
-            return None;
-        }
-        spans.push((hs + 1..he, ss..se));
+        let new_name = normalize_name(name, comment, read_type).ok()?;
+        let out_len = 1 + new_name.len() + 1 + (se - ss) + 1;
+        total = total.checked_add(out_len)?;
+        spans.push(Span {
+            header: hs + 1..he,
+            seq: ss..se,
+            out_len,
+        });
         pos = qn;
     }
     if spans.is_empty() {
         return None; // "no records" 错误走串行路径逐字产出
     }
-    let chunks: Vec<Vec<u8>> = spans
-        .par_iter()
-        .map(|(hr, sr)| {
-            let header = std::str::from_utf8(&input[hr.clone()]).expect("上方已校验 UTF-8");
-            let seq = &input[sr.clone()];
-            let (name, comment) = split_name_comment(header);
-            let new_name = update_read_name_for_trinity(name, comment, read_type)
-                .expect("上方已校验规范化成功");
-            let mut out = Vec::with_capacity(new_name.len() + seq.len() + 3);
-            out.push(b'>');
-            out.extend_from_slice(new_name.as_bytes());
-            out.push(b'\n');
-            if revcomp {
-                out.extend_from_slice(&revcomp_seq(seq));
-            } else {
-                out.extend_from_slice(seq);
-            }
-            out.push(b'\n');
-            out
-        })
-        .collect();
-    let total: usize = chunks.iter().map(|c| c.len()).sum();
-    let mut out = Vec::with_capacity(total);
-    for c in chunks {
-        out.extend_from_slice(&c);
+
+    // 单一输出缓冲 + 每块精确长度的可变切片（顺序切分，安全且不相交）。
+    let n_blocks = spans.len().div_ceil(FQ_FA_BLOCK_RECORDS);
+    let mut out = vec![0u8; total];
+    let mut blocks: Vec<&mut [u8]> = Vec::with_capacity(n_blocks);
+    let mut rest: &mut [u8] = &mut out;
+    for chunk in spans.chunks(FQ_FA_BLOCK_RECORDS) {
+        let block_len: usize = chunk.iter().map(|s| s.out_len).sum();
+        let (head, tail) = rest.split_at_mut(block_len);
+        blocks.push(head);
+        rest = tail;
     }
+    debug_assert!(rest.is_empty());
+
+    (0..n_blocks).into_par_iter().zip(blocks).for_each(|(bi, block)| {
+        let rec_start = bi * FQ_FA_BLOCK_RECORDS;
+        let rec_end = (rec_start + FQ_FA_BLOCK_RECORDS).min(spans.len());
+        let mut off = 0usize;
+        for sp in &spans[rec_start..rec_end] {
+            let len = sp.out_len;
+            let dst = &mut block[off..off + len];
+            let header = std::str::from_utf8(&input[sp.header.clone()]).expect("上方已校验 UTF-8");
+            let (name, comment) = split_name_comment(header);
+            let new_name = normalize_name(name, comment, read_type).expect("上方已校验规范化成功");
+            let name_len = new_name.len();
+            let seq = &input[sp.seq.clone()];
+            dst[0] = b'>';
+            new_name.write_into(&mut dst[1..1 + name_len]);
+            dst[1 + name_len] = b'\n';
+            let seq_start = 2 + name_len;
+            let seq_dst = &mut dst[seq_start..seq_start + seq.len()];
+            if revcomp {
+                revcomp_into(seq, seq_dst);
+            } else {
+                seq_dst.copy_from_slice(seq);
+            }
+            dst[seq_start + seq.len()] = b'\n';
+            off += len;
+        }
+        debug_assert_eq!(off, block.len());
+    });
     Some(out)
 }
 
@@ -577,6 +688,41 @@ mod tests {
         assert!(fq_records_to_fa_par(b"r1\nAC\n+\nII\n", ReadType::R1, false).is_none());
         assert!(fq_records_to_fa_par(b"@r\nACGTA\n+\nIIII\n", ReadType::R1, false).is_none());
         assert!(fq_records_to_fa_par(b"@r 2:N:0:2\nAC\n+\nII\n", ReadType::R1, false).is_none());
+    }
+
+    /// 回归: 跨多个并行填充块（FQ_FA_BLOCK_RECORDS）时输出逐字节 == 串行参考，
+    /// 含变长序列（每块输出长度不同）与 -r 反向互补。
+    #[test]
+    fn fq_to_fa_large_cross_block_matches_serial() {
+        let n = FQ_FA_BLOCK_RECORDS + 123;
+        let mut input = Vec::new();
+        for i in 0..n {
+            input.extend_from_slice(format!("@read{i} 1:N:0:1\n").as_bytes());
+            let seq: &[u8] = if i % 7 == 0 {
+                b"ACGTNacgt"
+            } else {
+                b"ACGTACGTACGT"
+            };
+            input.extend_from_slice(seq);
+            input.extend_from_slice(b"\n+\n");
+            input.extend(std::iter::repeat(b'I').take(seq.len()));
+            input.push(b'\n');
+        }
+        for rc in [false, true] {
+            let par = fq_records_to_fa(&input, ReadType::R1, rc).unwrap();
+            let ser = fq_records_to_fa_serial_ref(&input, ReadType::R1, rc).unwrap();
+            assert_eq!(par, ser, "rc={rc}");
+        }
+
+        let mut input2 = Vec::new();
+        for i in 0..(FQ_FA_BLOCK_RECORDS + 1) {
+            input2.extend_from_slice(format!("@r{i}\nTTTT\n+\nIIII\n").as_bytes());
+        }
+        for rc in [false, true] {
+            let par = fq_records_to_fa(&input2, ReadType::R2, rc).unwrap();
+            let ser = fq_records_to_fa_serial_ref(&input2, ReadType::R2, rc).unwrap();
+            assert_eq!(par, ser, "rc={rc}");
+        }
     }
 
     /// 串行参考实现（= 原 fq_records_to_fa 主体，供 oracle 对拍）。

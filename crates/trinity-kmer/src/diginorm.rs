@@ -31,7 +31,6 @@
 //!    nbkc/merge 脚本数值化解析; 直接 f32 as f64 会在 CV/ratio 边界分歧）。median 是整数文本 → 精确直转。
 //! 2. PE merge → StatsRow: MergedRow 的 %.1f 字符串再 parse 回 f64（镜像 pairs.stats 落盘文本）。
 
-use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -42,9 +41,14 @@ use trinity_common::io_util::open_maybe_gz;
 use trinity_common::kmer::{KmerId, RollingKey};
 
 use crate::counter::CountMap;
+use crate::coverage_stats::{
+    coverage_stats_rows_compact_of, sort_compact_stats_rows, CompactStatsRow, CompactStatsRows,
+};
+#[cfg(test)]
 use crate::coverage_stats::{coverage_stats_rows_of, CoverageStatsRow};
 use crate::drand48::Drand48;
-use crate::nbkc::{merge_pairs, select, MergedRow, NbkcParams, StatsRow};
+#[cfg(test)]
+use crate::nbkc::{merge_pairs, MergedRow, NbkcParams, StatsRow};
 use crate::read_names::{core_read_name, fq_records_to_fa, ReadType};
 
 /// together 模式参数（默认值 = 原版默认: KMER_SIZE 25、MIN_KMER_COV_CONST 2 "DO NOT CHANGE"、
@@ -207,25 +211,37 @@ pub fn run(
             let mut table = stats_query_table(&left_fa, params);
             table.merge_other(stats_query_table(&right_fa, params));
             lap!("stats_query_table", __t);
-            let left_rows = sorted_stats_rows(&left_fa, &table, params)?;
-            let right_rows = sorted_stats_rows(&right_fa, &table, params)?;
+            let left_stats = sorted_stats_rows_compact(&left_fa, &table, params)?;
+            let right_stats = sorted_stats_rows_compact(&right_fa, &table, params)?;
             lap!("sorted_stats_rows", __t);
             // 计数表此后无消费方（行选择/索引/抽取均不查表）——立即释放
             // （QM4 合并表 ~4.1GB; 刀M7b）
             drop(table);
-            let merged = merge_pairs(&left_rows, &right_rows);
-            let final_rows = merged_to_stats_rows(&merged);
-            let selected = select_rows(&final_rows, params)?;
-            lap!("select_rows", __t);
-            let index = index_keys(&selected);
+            let index = {
+                let left_names: &[u8] = left_stats.owned_names.as_deref().unwrap_or(&left_fa);
+                let right_names: &[u8] = right_stats.owned_names.as_deref().unwrap_or(&right_fa);
+                let merged = merge_pairs_compact(
+                    &left_stats.rows,
+                    left_names,
+                    &right_stats.rows,
+                    right_names,
+                );
+                lap!("merge_pairs", __t);
+                let index = select_compact_index(
+                    merged.len(),
+                    merged.iter().map(|m| {
+                        let names = if m.side == 0 { left_names } else { right_names };
+                        let name = &names[m.core_off..m.core_off + m.core_len as usize];
+                        (name, m.median, m.mean, m.stdev)
+                    }),
+                    params,
+                )?;
+                lap!("select_rows", __t);
+                index
+            };
+            drop(left_stats);
+            drop(right_stats);
             lap!("index_keys", __t);
-            // 行集与中间产物此后无消费方（emit 只用 index）——释放
-            // （QM4 双侧行集+merged+selected ~3GB; 刀M7b）
-            drop(left_rows);
-            drop(right_rows);
-            drop(merged);
-            drop(final_rows);
-            drop(selected);
             // 两侧输出并行（抽取+写盘, 各侧独立）
             let (l, r) = std::thread::scope(|s| {
                 let hl = s.spawn(|| {
@@ -275,12 +291,20 @@ pub fn run(
             let need_raw = !(params.fa_direct && fmt == SeqFormat::Fq) || params.keep_fq;
             let raw = need_raw.then_some(raw);
             let table = stats_query_table(&fa, params);
-            let rows = sorted_stats_rows(&fa, &table, params)?;
+            let rows = sorted_stats_rows_compact(&fa, &table, params)?;
             drop(table); // 同双侧: 行阶段后无消费方（刀M7b）
-            let selected = select_rows(&rows, params)?;
-            let index = index_keys(&selected);
+            let index = {
+                let names: &[u8] = rows.owned_names.as_deref().unwrap_or(&fa);
+                select_compact_index(
+                    rows.rows.len(),
+                    rows.rows.iter().map(|r| {
+                        let name = &names[r.acc_off..r.acc_off + r.acc_len as usize];
+                        (name, r.median as f64, r.mean, r.stdev)
+                    }),
+                    params,
+                )?
+            };
             drop(rows); // emit 只用 index（刀M7b）
-            drop(selected);
             let (out, out_fmt) = emit_side(
                 raw.as_deref(),
                 &fa,
@@ -316,7 +340,7 @@ fn emit_side(
     fa: &[u8],
     fmt: SeqFormat,
     params: &DigiNormParams,
-    index: &HashSet<String>,
+    index: &NameSet,
     dst: SideOut<'_>,
 ) -> Result<(PathBuf, SeqFormat), CommonError> {
     if params.fa_direct && fmt == SeqFormat::Fq {
@@ -595,6 +619,20 @@ impl CountTable {
     }
 
     /// stats 阶段恒 DS（见模块文档）
+    fn coverage_compact_rows(
+        &self,
+        reads_fa: &[u8],
+        k: usize,
+    ) -> Result<CompactStatsRows, CommonError> {
+        match self {
+            CountTable::S(m) => coverage_stats_rows_compact_of::<u64>(reads_fa, m, k, true),
+            CountTable::N(m) => coverage_stats_rows_compact_of::<u128>(reads_fa, m, k, true),
+            CountTable::W(m) => coverage_stats_rows_compact_of::<KmerId>(reads_fa, m, k, true),
+        }
+    }
+
+    /// 旧 String 行路径（仅测试 oracle 用）。
+    #[cfg(test)]
     fn coverage_rows(
         &self,
         reads_fa: &[u8],
@@ -689,16 +727,26 @@ fn canonical_merge_sum_of<K: RollingKey>(
 
 // ---------------------------------------------------------------- stats → 排序 → 文本往返
 
-/// 一侧 stats: 行集 → TSV 文本（与 fastaToKmerCoverageStats 落盘字节一致）→
-/// 按 acc 字节序排序（镜像 `head -n1 > sort && tail -n +2 | sort -k1,1`）→
-/// 逐行 parse 成 StatsRow（**第一次文本往返**: median 整数文本精确、mean/stdev 经 %g6 文本）。
-///
-/// 排序用字节序（C locale）; 原版 `sort -k1,1` 用环境 locale，非 ASCII acc 时可能分歧
-/// （Trinity 管道 acc 均为 ASCII）。tie-break 比较整行，镜像 GNU sort 的 last-resort 比较。
-///
-/// 查表恒用 canonical 键（ds=true）: fastaToKmerCoverageStats.cpp:75 `is_DS = !isArgSet("--SS")`
-/// 且 insilico_read_normalization.pl:838 只在非 SS 时加 `--DS`、**从不传 `--SS`** →
-/// stats 阶段恒 DS。SS 模式的 canonical 化已在 [`stats_query_table`] 的表侧完成。
+/// 紧凑一侧 stats: 计算并排序。大样本路径不物化逐 read String（见
+/// [`crate::coverage_stats::CompactStatsRows`]），排序语义与原
+/// `stats_lines + par_sort_by` 逐字节一致。
+fn sorted_stats_rows_compact(
+    reads_fa: &[u8],
+    counts: &CountTable,
+    params: &DigiNormParams,
+) -> Result<CompactStatsRows, CommonError> {
+    let mut rows = counts.coverage_compact_rows(reads_fa, params.k)?;
+    let CompactStatsRows {
+        rows: ref mut r,
+        owned_names: ref owned,
+    } = rows;
+    let names: &[u8] = owned.as_deref().unwrap_or(reads_fa);
+    sort_compact_stats_rows(r, names);
+    Ok(rows)
+}
+
+/// 旧 String 行路径（仅测试 oracle 用）：保留原实现供紧凑路径逐字段对拍。
+#[cfg(test)]
 fn sorted_stats_rows(
     reads_fa: &[u8],
     counts: &CountTable,
@@ -717,8 +765,8 @@ fn sorted_stats_rows(
 
 /// 渲染 stats 行文本（无表头; 与 write_stats_tsv 的数据行逐字节一致——
 /// 本函数与 write_stats_tsv 的 writeln! 格式串逐字符相同，oracle 测试锁定）。
+#[cfg(test)]
 fn stats_lines(rows: &[CoverageStatsRow]) -> Vec<String> {
-    use rayon::prelude::*;
     rows.par_iter()
         .map(|r| {
             format!(
@@ -732,50 +780,281 @@ fn stats_lines(rows: &[CoverageStatsRow]) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
 fn acc_field(line: &str) -> &str {
     line.split('\t').next().unwrap_or("")
 }
 
 /// parse 一行 stats 文本（DelimParser 语义: \t 列; acc/median_cov/mean_cov/stdev）。
-/// "nan"/"-nan"/"-0" 等文本 Rust f64 parse 均接受; 数值语义与 perl 数值化一致
-/// （NaN 比较恒 false、-0 == 0）——除符号: perl 数值化丢弃 -0 的符号
-/// （`"-0"+0 == 0`），Rust parse 保号 → 此处归一为 +0，否则 merge 的 %.1f 会打
-/// 出 "-0.0" 而原版是 "0.0"（oracle 实测，pair4 短 read 的 stdev 列）。
+#[cfg(test)]
 fn parse_stats_line(line: &str) -> StatsRow {
     let f: Vec<&str> = line.split('\t').collect();
     StatsRow {
         acc: f.first().copied().unwrap_or("").to_string(),
-        median: parse_num(f.get(1).copied().unwrap_or("nan")),
-        mean: parse_num(f.get(2).copied().unwrap_or("nan")),
-        stdev: parse_num(f.get(3).copied().unwrap_or("nan")),
+        median: crate::fmt::parse_num(f.get(1).copied().unwrap_or("nan")),
+        mean: crate::fmt::parse_num(f.get(2).copied().unwrap_or("nan")),
+        stdev: crate::fmt::parse_num(f.get(3).copied().unwrap_or("nan")),
     }
 }
 
-fn parse_num(s: &str) -> f64 {
-    let v: f64 = s.parse().unwrap_or(f64::NAN);
-    if v == 0.0 {
-        0.0
+// ---------------------------------------------------------------- 紧凑 merge / select / 索引
+
+/// 原 `core_acc`: 仅剥结尾 "/1" 或 "/2"（一次）。字节版避免逐行 String 分配。
+fn core_acc_bytes(acc: &[u8]) -> &[u8] {
+    if let Some(s) = acc.strip_suffix(b"/1") {
+        s
+    } else if let Some(s) = acc.strip_suffix(b"/2") {
+        s
     } else {
-        v
+        acc
     }
 }
 
-/// PE merge → StatsRow（**第二次文本往返**: MergedRow 的 %.1f 列被 nbkc 当作
-/// pairs.stats 文本 parse; "10.5"/"NaN" 等）。单端跳过 merge。
+/// build_selected_index（L470-501）: 名单键 = 名单行剥尾部 "/"+单字 \w 字符
+/// （`s|/\w$||`——比 core_acc 的仅 /1|/2 更宽: "/3" 也剥; \w = [A-Za-z0-9_]）。
+fn index_key_bytes(s: &[u8]) -> &[u8] {
+    if s.len() >= 2 && s[s.len() - 2] == b'/' && is_word_byte(s[s.len() - 1]) {
+        &s[..s.len() - 2]
+    } else {
+        s
+    }
+}
+
+/// 紧凑 PE merge 行: core 名引用左/右名字缓冲（side: 0=left, 1=right），
+/// 三项数值是 `avg_1f` 文本往返后的 f64（与原 `merged_to_stats_rows` 一致）。
+#[derive(Debug, Clone, Copy)]
+struct CompactMergedRow {
+    median: f64,
+    mean: f64,
+    stdev: f64,
+    core_off: usize,
+    core_len: u32,
+    side: u8,
+}
+
+/// `sprintf("%.1f", (l+r)/2)` 镜像 + `parse_num` 往返；复用 scratch 不分配。
+fn avg_1f_parsed(l: f64, r: f64, scratch: &mut String) -> f64 {
+    use std::fmt::Write as _;
+    scratch.clear();
+    write!(scratch, "{:.1}", (l + r) / 2.0).expect("write to String cannot fail");
+    crate::fmt::parse_num(scratch)
+}
+
+/// 紧凑版 `merge_pairs`（nbkc_merge_left_right_stats.pl L89-148）: 比较 core 字节
+/// （剥 /1|/2），数值经 %.1f 文本往返；输出顺序/跳过语义与 [`merge_pairs`] 相同。
+fn merge_pairs_compact(
+    left: &[CompactStatsRow],
+    left_names: &[u8],
+    right: &[CompactStatsRow],
+    right_names: &[u8],
+) -> Vec<CompactMergedRow> {
+    let mut li = 0usize;
+    let mut ri = 0usize;
+    let mut out = Vec::new();
+    let mut scratch = String::new();
+    while li < left.len() && ri < right.len() {
+        let l = &left[li];
+        let r = &right[ri];
+        let l_acc = &left_names[l.acc_off..l.acc_off + l.acc_len as usize];
+        let r_acc = &right_names[r.acc_off..r.acc_off + r.acc_len as usize];
+        let lc = core_acc_bytes(l_acc);
+        let rc = core_acc_bytes(r_acc);
+        match lc.cmp(rc) {
+            std::cmp::Ordering::Less => li += 1,
+            std::cmp::Ordering::Greater => ri += 1,
+            std::cmp::Ordering::Equal => {
+                out.push(CompactMergedRow {
+                    median: avg_1f_parsed(l.median as f64, r.median as f64, &mut scratch),
+                    mean: avg_1f_parsed(l.mean, r.mean, &mut scratch),
+                    stdev: avg_1f_parsed(l.stdev, r.stdev, &mut scratch),
+                    core_off: l.acc_off,
+                    core_len: u32::try_from(lc.len())
+                        .expect("core read name exceeds 4GB"),
+                    side: 0,
+                });
+                li += 1;
+                ri += 1;
+            }
+        }
+    }
+    out
+}
+
+/// 紧凑名字集合（替代 `HashSet<String>`）: 名字字节集中在单一 arena，开放寻址
+/// 表存 entry id。2000 万 selected read 不再产生 2000 万个小 String 分配
+/// （否则 mimalloc 64 KB 段同样会把 `vm.max_map_count` 撑爆）。
+struct NameSet {
+    arena: Vec<u8>,
+    entries: Vec<NameEntry>,
+    /// 0 = 空槽; 否则 entry id + 1
+    table: Vec<u32>,
+}
+
+#[derive(Clone, Copy)]
+struct NameEntry {
+    off: usize,
+    len: u32,
+}
+
+impl NameSet {
+    fn with_expected(rows: usize) -> Self {
+        let table_len = (rows.saturating_add(1) * 10 / 7 + 1)
+            .next_power_of_two()
+            .max(1024);
+        NameSet {
+            arena: Vec::new(),
+            entries: Vec::with_capacity(rows),
+            table: vec![0u32; table_len],
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn name(&self, id: u32) -> &[u8] {
+        let e = self.entries[id as usize];
+        &self.arena[e.off..e.off + e.len as usize]
+    }
+
+    fn hash(name: &[u8]) -> u64 {
+        use std::hash::Hasher;
+        let mut h = rustc_hash::FxHasher::default();
+        h.write(name);
+        h.finish()
+    }
+
+    fn rehash(&mut self, new_len: usize) {
+        let mut table = vec![0u32; new_len];
+        let mask = new_len - 1;
+        for (i, e) in self.entries.iter().enumerate() {
+            let name = &self.arena[e.off..e.off + e.len as usize];
+            let mut slot = (Self::hash(name) as usize) & mask;
+            while table[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            table[slot] = i as u32 + 1;
+        }
+        self.table = table;
+    }
+
+    /// 插入（已存在则返回既有 id）: 与 HashSet 插入去重语义一致。
+    fn insert(&mut self, name: &[u8]) -> u32 {
+        if self.table.is_empty() {
+            self.rehash(1024);
+        }
+        if (self.entries.len() + 1) * 10 >= self.table.len() * 7 {
+            let new_len = self.table.len() * 2;
+            self.rehash(new_len);
+        }
+        let mask = self.table.len() - 1;
+        let mut slot = (Self::hash(name) as usize) & mask;
+        loop {
+            let v = self.table[slot];
+            if v == 0 {
+                let id = self.entries.len();
+                let off = self.arena.len();
+                self.arena.extend_from_slice(name);
+                self.entries.push(NameEntry {
+                    off,
+                    len: u32::try_from(name.len()).expect("read name exceeds 4GB"),
+                });
+                self.table[slot] = id as u32 + 1;
+                return id as u32;
+            }
+            let e = self.entries[(v - 1) as usize];
+            if e.len as usize == name.len()
+                && &self.arena[e.off..e.off + name.len()] == name
+            {
+                return v - 1;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn find(&self, name: &[u8]) -> Option<u32> {
+        if self.table.is_empty() {
+            return None;
+        }
+        let mask = self.table.len() - 1;
+        let mut slot = (Self::hash(name) as usize) & mask;
+        loop {
+            let v = self.table[slot];
+            if v == 0 {
+                return None;
+            }
+            let e = self.entries[(v - 1) as usize];
+            if e.len as usize == name.len()
+                && &self.arena[e.off..e.off + name.len()] == name
+            {
+                return Some(v - 1);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    #[cfg(test)]
+    fn contains(&self, name: &str) -> bool {
+        self.find(name.as_bytes()).is_some()
+    }
+
+    #[cfg(test)]
+    fn iter_names(&self) -> impl Iterator<Item = &[u8]> {
+        (0..self.entries.len() as u32).map(move |i| self.name(i))
+    }
+}
+
+/// 紧凑版 `select_rows + index_keys`: 按 nbkc_normalize.pl 规则过滤/概率保留
+/// （Drand48 seed 12345，随机数消耗序与 [`crate::nbkc::select`] 完全一致），
+/// 保留的 core 名经 `index_keys` 剥离后直接插入 [`NameSet`]。
+fn select_compact_index<'a>(
+    n_rows: usize,
+    rows: impl Iterator<Item = (&'a [u8], f64, f64, f64)>,
+    params: &DigiNormParams,
+) -> Result<NameSet, CommonError> {
+    if n_rows == 0 {
+        return Err(CommonError::FastqFormat(
+            "Error, no reads made it to the normalization process...".to_string(),
+        ));
+    }
+    let mut rng = Drand48::new(12345);
+    let mut index = NameSet::with_expected(n_rows);
+    for (acc, median, mean, stdev) in rows {
+        if median < params.min_cov {
+            continue;
+        }
+        if mean <= 0.0 {
+            continue;
+        }
+        let cv = stdev / mean;
+        if cv > params.max_cv {
+            continue;
+        }
+        if rng.next_f64() <= params.max_cov / median {
+            let core = core_acc_bytes(acc);
+            index.insert(index_key_bytes(core));
+        }
+    }
+    Ok(index)
+}
+
+/// 旧 String 路径（仅测试 oracle 用）。
+#[cfg(test)]
 fn merged_to_stats_rows(merged: &[MergedRow]) -> Vec<StatsRow> {
     merged
         .iter()
         .map(|m| StatsRow {
             acc: m.core.clone(),
-            median: parse_num(&m.median),
-            mean: parse_num(&m.mean),
-            stdev: parse_num(&m.stdev),
+            median: crate::fmt::parse_num(&m.median),
+            mean: crate::fmt::parse_num(&m.mean),
+            stdev: crate::fmt::parse_num(&m.stdev),
         })
         .collect()
 }
 
 /// nbkc_normalize.pl: srand(12345) 每 run 一次（PE together 是单次进程调用）。
 /// 名单为空输入（stats 无数据行）时镜像原版 die "no reads made it..."。
+#[cfg(test)]
 fn select_rows(rows: &[StatsRow], params: &DigiNormParams) -> Result<Vec<String>, CommonError> {
     if rows.is_empty() {
         return Err(CommonError::FastqFormat(
@@ -783,7 +1062,7 @@ fn select_rows(rows: &[StatsRow], params: &DigiNormParams) -> Result<Vec<String>
         ));
     }
     let mut rng = Drand48::new(12345);
-    Ok(select(
+    Ok(crate::nbkc::select(
         rows,
         &NbkcParams {
             max_cov: params.max_cov,
@@ -794,20 +1073,14 @@ fn select_rows(rows: &[StatsRow], params: &DigiNormParams) -> Result<Vec<String>
     ))
 }
 
-/// build_selected_index（L470-501）: 名单键 = 名单行剥尾部 "/"+单字 \w 字符
-/// （`s|/\w$||`——比 core_acc 的仅 /1|/2 更宽: "/3" 也剥; \w = [A-Za-z0-9_]）。
-fn index_keys(selected: &[String]) -> HashSet<String> {
-    selected
-        .iter()
-        .map(|s| {
-            let b = s.as_bytes();
-            if b.len() >= 2 && b[b.len() - 2] == b'/' && is_word_byte(b[b.len() - 1]) {
-                s[..s.len() - 2].to_string()
-            } else {
-                s.clone()
-            }
-        })
-        .collect()
+/// build_selected_index（L470-501）原文 String 版（仅测试 oracle 用）。
+#[cfg(test)]
+fn index_keys(selected: &[String]) -> NameSet {
+    let mut set = NameSet::with_expected(selected.len());
+    for s in selected {
+        set.insert(index_key_bytes(s.as_bytes()));
+    }
+    set
 }
 
 fn is_word_byte(b: u8) -> bool {
@@ -827,7 +1100,7 @@ fn is_word_byte(b: u8) -> bool {
 fn extract_to_file(
     data: &[u8],
     fmt: SeqFormat,
-    index: &HashSet<String>,
+    index: &NameSet,
     out_path: &Path,
 ) -> Result<(), CommonError> {
     use std::io::Write;
@@ -836,20 +1109,23 @@ fn extract_to_file(
     }
     let file = std::fs::File::create(out_path)?;
     let mut w = std::io::BufWriter::with_capacity(1 << 22, file);
-    let mut found: HashSet<String> = HashSet::new();
+    let mut found: Vec<bool> = vec![false; index.len()];
     match fmt {
         SeqFormat::Fq => extract_fq_records(data, index, &mut w, &mut found)?,
         SeqFormat::Fa => extract_fa_records(data, index, &mut w, &mut found)?,
     }
     w.flush()?;
-    let missing: Vec<&String> = index.difference(&found).collect();
+    let missing: Vec<&[u8]> = (0..index.len() as u32)
+        .filter(|&i| !found[i as usize])
+        .map(|i| index.name(i))
+        .collect();
     if !missing.is_empty() {
         return Err(CommonError::FastqFormat(format!(
             "Error, not all specified records have been retrieved (missing {}): {}",
             missing.len(),
             missing
                 .iter()
-                .map(|s| s.as_str())
+                .map(|b| String::from_utf8_lossy(b))
                 .collect::<Vec<_>>()
                 .join(",")
         )));
@@ -870,9 +1146,9 @@ fn extract_to_file(
 /// data[pos..end] 原位切片流出, 逐命中写 BufWriter。
 fn extract_fq_records(
     data: &[u8],
-    index: &HashSet<String>,
+    index: &NameSet,
     w: &mut impl std::io::Write,
-    found: &mut HashSet<String>,
+    found: &mut [bool],
 ) -> Result<(), CommonError> {
     // pass 1: 记录起点（每记录 4 行; 残尾也是一条记录 → 错误路径）
     let mut starts: Vec<usize> = Vec::new();
@@ -892,11 +1168,16 @@ fn extract_fq_records(
         }
         pos = p;
     }
-    // pass 2: 并行逐记录（逻辑与串行版逐行同构）; 命中 = (acc, 记录区间)
-    type MaybeHit = Option<(String, usize, usize)>;
-    let hits: Result<Vec<MaybeHit>, CommonError> = starts
+    // pass 2: 并行逐记录（逻辑与串行版逐行同构）; 命中 = (名单 id, 记录区间)。
+    // 注意: 用 indexed map → Vec<Option<...>> 直接收集，不能用 `Result<Vec<_>,_>`
+    // collect（Rayon 会转 unindexed while_some + ListVecFolder：每个拆分任务一个
+    // Vec + LinkedList 节点，千万级 read 会产生千万级小分配 → VMA 爆炸）。错误仅
+    // 出现在畸形输入，用 Mutex 记录记录序最小的一条并在串行写前返回。
+    type MaybeHit = Option<(u32, usize, usize)>;
+    let saved_error: std::sync::Mutex<Option<(usize, CommonError)>> = std::sync::Mutex::new(None);
+    let hits: Vec<MaybeHit> = starts
         .par_iter()
-        .map(|&pos| {
+        .map(|&pos| -> MaybeHit {
             let mut lines: [Option<&[u8]>; 4] = [None; 4];
             let mut p = pos;
             for slot in lines.iter_mut() {
@@ -911,38 +1192,56 @@ fn extract_fq_records(
                 p = end;
             }
             let n_lines = lines.iter().filter(|l| l.is_some()).count();
-            let record: Vec<&[u8]> = lines.iter().flatten().copied().collect();
-            if record.is_empty() {
-                return Ok(None);
+            if n_lines == 0 {
+                return None;
             }
             if n_lines < 4 {
-                return Err(CommonError::FastqFormat(format!(
+                let mut joined = Vec::new();
+                for l in lines.iter().flatten() {
+                    joined.extend_from_slice(l);
+                }
+                let err = CommonError::FastqFormat(format!(
                     "Error, fastQ entry doesn't have 4 lines: {}",
-                    String::from_utf8_lossy(&record.concat())
-                )));
+                    String::from_utf8_lossy(&joined)
+                ));
+                let mut slot = saved_error.lock().unwrap();
+                if slot.as_ref().map_or(true, |(p0, _)| pos < *p0) {
+                    *slot = Some((pos, err));
+                }
+                return None;
             }
-            let name_line = trim_line_end(record[0]);
+            let name_line = trim_line_end(lines[0].expect("4 行齐全时首行必在"));
             if !name_line.starts_with(b"@") {
-                return Err(CommonError::FastqFormat(format!(
+                let err = CommonError::FastqFormat(format!(
                     "Error, cannot identify first line as read name line: {}",
-                    String::from_utf8_lossy(record[0])
-                )));
+                    String::from_utf8_lossy(lines[0].unwrap())
+                ));
+                let mut slot = saved_error.lock().unwrap();
+                if slot.as_ref().map_or(true, |(p0, _)| pos < *p0) {
+                    *slot = Some((pos, err));
+                }
+                return None;
             }
             // Fastq_record.pm: read_name = split(/\s+/, $name_line)[0] 去 '@'
             let token = first_token(&name_line[1..]);
             let acc = core_read_name(&String::from_utf8_lossy(token));
-            if index.contains(&acc) {
-                // 记录区间 [pos, p) = 原始 4 行（含行尾; 末行可无 \n）——
-                // 与旧版逐行 concat 的输出字节恒等
-                Ok(Some((acc, pos, p)))
-            } else {
-                Ok(None)
+            match index.find(acc.as_bytes()) {
+                Some(id) => {
+                    // 记录区间 [pos, p) = 原始 4 行（含行尾; 末行可无 \n）——
+                    // 与旧版逐行 concat 的输出字节恒等
+                    Some((id, pos, p))
+                }
+                None => None,
             }
         })
         .collect();
-    for (acc, start, end) in hits?.into_iter().flatten() {
+    let take_err = saved_error.lock().unwrap().take();
+    if let Some((_, err)) = take_err {
+        return Err(err);
+    }
+    for (id, start, end) in hits.into_iter().flatten() {
         w.write_all(&data[start..end])?;
-        found.insert(acc);
+        found[id as usize] = true;
     }
     Ok(())
 }
@@ -954,9 +1253,9 @@ fn extract_fq_records(
 /// 多行 fa 的输出与输入**不是**字节一致，这是原版行为）。无 word 字符的块跳过。
 fn extract_fa_records(
     data: &[u8],
-    index: &HashSet<String>,
+    index: &NameSet,
     w: &mut impl std::io::Write,
-    found: &mut HashSet<String>,
+    found: &mut [bool],
 ) -> Result<(), CommonError> {
     // 分块: "\n>" 为界（首块 = 首个 "\n>" 前）
     let mut chunks: Vec<&[u8]> = Vec::new();
@@ -998,8 +1297,8 @@ fn extract_fa_records(
         // acc = split(/\s+/, $header)[0]，再 s|/[12]\s*$||
         let token = first_token(header);
         let acc = strip_pair_suffix(&String::from_utf8_lossy(token));
-        if index.contains(&acc) {
-            found.insert(acc);
+        if let Some(id) = index.find(acc.as_bytes()) {
+            found[id as usize] = true;
             w.write_all(b">")?;
             w.write_all(header)?;
             w.write_all(b"\n")?;
@@ -1348,19 +1647,19 @@ mod tests {
         let data = b"@r1/1 desc\r\nACGT\n+r1\nIIII\n@r2/1\nTT\n+\nII";
         let idx = index_keys(&["r1".into()]);
         let mut out = Vec::new();
-        let mut found = HashSet::new();
+        let mut found = vec![false; idx.len()];
         extract_fq_records(data, &idx, &mut out, &mut found).unwrap();
         assert_eq!(out, b"@r1/1 desc\r\nACGT\n+r1\nIIII\n");
         let idx = index_keys(&["r2".into()]);
         let mut out = Vec::new();
-        let mut found = HashSet::new();
+        let mut found = vec![false; idx.len()];
         extract_fq_records(data, &idx, &mut out, &mut found).unwrap();
         assert_eq!(out, b"@r2/1\nTT\n+\nII"); // 无尾换行原样透传
                                               // 记录内空行: 作为 4 行之一透传（seq 位空行 → 原版无长度校验照样输出）
         let data = b"@r4/1\n\n+\nII\n";
         let idx = index_keys(&["r4".into()]);
         let mut out = Vec::new();
-        let mut found = HashSet::new();
+        let mut found = vec![false; idx.len()];
         extract_fq_records(data, &idx, &mut out, &mut found).unwrap();
         assert_eq!(out, b"@r4/1\n\n+\nII\n");
     }
@@ -1371,7 +1670,7 @@ mod tests {
         let idx = index_keys(&[]);
         // 尾部多余空行 → 读到 1 行即 EOF
         let mut out = Vec::new();
-        let mut found = HashSet::new();
+        let mut found = vec![false; idx.len()];
         let e = extract_fq_records(b"@r\nAC\n+\nII\n\n", &idx, &mut out, &mut found);
         assert!(e.is_err());
         let e = extract_fq_records(b"r\nAC\n+\nII\n", &idx, &mut out, &mut found);
@@ -1387,7 +1686,7 @@ mod tests {
         let idx = index_keys(&["xandmore".into()]);
         let data = b"@x_forwardandmore_reverse/1\nAC\n+\nII\n";
         let mut out = Vec::new();
-        let mut found = HashSet::new();
+        let mut found = vec![false; idx.len()];
         extract_fq_records(data, &idx, &mut out, &mut found).unwrap();
         assert_eq!(out.len(), data.len());
     }
@@ -1400,22 +1699,22 @@ mod tests {
         let idx = index_keys(&["a".into(), "b".into()]);
         let data = b">a desc line\nACGT\nACGT\n>b/1\nTT\n";
         let mut out = Vec::new();
-        let mut found = HashSet::new();
+        let mut found = vec![false; idx.len()];
         extract_fa_records(data, &idx, &mut out, &mut found).unwrap();
         assert_eq!(out, b">a desc line\nACGTACGT\n>b/1\nTT\n");
-        assert!(found.contains("a"));
+        assert!(found[idx.find(b"a").unwrap() as usize]);
         // ">" 在序列行中间不切（分隔符是 "\n>"）
         let data = b">c/2 x\nAC>GT\n";
         let idx2 = index_keys(&["c".into()]);
         let mut out = Vec::new();
-        let mut found = HashSet::new();
+        let mut found = vec![false; idx2.len()];
         extract_fa_records(data, &idx2, &mut out, &mut found).unwrap();
         assert_eq!(out, b">c/2 x\nAC>GT\n");
         // 控制字符（\r 等）删除; 前导空块跳过
         let data = b"\n>d/1\r\nAC\rGT\n";
         let idx3 = index_keys(&["d".into()]);
         let mut out = Vec::new();
-        let mut found = HashSet::new();
+        let mut found = vec![false; idx3.len()];
         extract_fa_records(data, &idx3, &mut out, &mut found).unwrap();
         assert_eq!(out, b">d/1\nACGT\n");
     }
@@ -1461,5 +1760,199 @@ mod tests {
             .to_str()
             .unwrap()
             .ends_with("s.fa.normalized_K25_maxC50_minC1_maxCV10000.fa"));
+    }
+
+    // ---------------- 紧凑 stats/merge/select/index 与 legacy oracle 对拍 ----------------
+
+    fn fixture_bytes(name: &str) -> Vec<u8> {
+        std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../fixtures/p1/diginorm")
+                .join(name),
+        )
+        .unwrap()
+    }
+
+    fn assert_compact_rows_match_legacy(
+        compact: &CompactStatsRows,
+        legacy: &[StatsRow],
+        reads_fa: &[u8],
+    ) {
+        let names = compact.owned_names.as_deref().unwrap_or(reads_fa);
+        assert_eq!(compact.rows.len(), legacy.len());
+        for (c, l) in compact.rows.iter().zip(legacy) {
+            let acc = &names[c.acc_off..c.acc_off + c.acc_len as usize];
+            assert_eq!(acc, l.acc.as_bytes());
+            assert_eq!((c.median as f64).to_bits(), l.median.to_bits());
+            assert_eq!(c.mean.to_bits(), l.mean.to_bits());
+            assert_eq!(c.stdev.to_bits(), l.stdev.to_bits());
+        }
+    }
+
+    fn assert_indexes_match(a: &NameSet, b: &NameSet) {
+        let mut av: Vec<&[u8]> = a.iter_names().collect();
+        let mut bv: Vec<&[u8]> = b.iter_names().collect();
+        av.sort_unstable();
+        bv.sort_unstable();
+        assert_eq!(av, bv);
+    }
+
+    fn legacy_single_index(fa: &[u8], p: &DigiNormParams, table: &CountTable) -> (Vec<StatsRow>, NameSet) {
+        let rows = sorted_stats_rows(fa, table, p).unwrap();
+        let selected = select_rows(&rows, p).unwrap();
+        let index = index_keys(&selected);
+        (rows, index)
+    }
+
+    fn compact_single_index(fa: &[u8], p: &DigiNormParams, table: &CountTable) -> (CompactStatsRows, NameSet) {
+        let rows = sorted_stats_rows_compact(fa, table, p).unwrap();
+        let names = rows.owned_names.as_deref().unwrap_or(fa);
+        let index = select_compact_index(
+            rows.rows.len(),
+            rows.rows.iter().map(|r| {
+                let acc = &names[r.acc_off..r.acc_off + r.acc_len as usize];
+                (acc, r.median as f64, r.mean, r.stdev)
+            }),
+            p,
+        )
+        .unwrap();
+        (rows, index)
+    }
+
+    #[test]
+    fn compact_stats_pipeline_matches_legacy_single() {
+        let p = DigiNormParams::default();
+        for name in ["pe.l.fa", "pe.r.fa"] {
+            let fa = fixture_bytes(name);
+            let table = stats_query_table(&fa, &p);
+            let (legacy_rows, legacy_index) = legacy_single_index(&fa, &p, &table);
+            let (compact_rows, compact_index) = compact_single_index(&fa, &p, &table);
+            assert_compact_rows_match_legacy(&compact_rows, &legacy_rows, &fa);
+            assert_indexes_match(&legacy_index, &compact_index);
+        }
+    }
+
+    #[test]
+    fn compact_stats_pipeline_matches_legacy_pe() {
+        let p = DigiNormParams::default();
+        let left_fa = fixture_bytes("pe.l.fa");
+        let right_fa = fixture_bytes("pe.r.fa");
+        let mut table = stats_query_table(&left_fa, &p);
+        table.merge_other(stats_query_table(&right_fa, &p));
+
+        let legacy_l = sorted_stats_rows(&left_fa, &table, &p).unwrap();
+        let legacy_r = sorted_stats_rows(&right_fa, &table, &p).unwrap();
+        let compact_l = sorted_stats_rows_compact(&left_fa, &table, &p).unwrap();
+        let compact_r = sorted_stats_rows_compact(&right_fa, &table, &p).unwrap();
+        assert_compact_rows_match_legacy(&compact_l, &legacy_l, &left_fa);
+        assert_compact_rows_match_legacy(&compact_r, &legacy_r, &right_fa);
+
+        let legacy_merged = merge_pairs(&legacy_l, &legacy_r);
+        let legacy_final = merged_to_stats_rows(&legacy_merged);
+        let legacy_selected = select_rows(&legacy_final, &p).unwrap();
+        let legacy_index = index_keys(&legacy_selected);
+
+        let lnames = compact_l.owned_names.as_deref().unwrap_or(&left_fa);
+        let rnames = compact_r.owned_names.as_deref().unwrap_or(&right_fa);
+        let compact_merged = merge_pairs_compact(
+            &compact_l.rows,
+            lnames,
+            &compact_r.rows,
+            rnames,
+        );
+        assert_eq!(compact_merged.len(), legacy_merged.len());
+        for (cm, lm) in compact_merged.iter().zip(&legacy_merged) {
+            let names = if cm.side == 0 { lnames } else { rnames };
+            let core = &names[cm.core_off..cm.core_off + cm.core_len as usize];
+            assert_eq!(core, lm.core.as_bytes());
+            assert_eq!(
+                cm.median.to_bits(),
+                crate::fmt::parse_num(&lm.median).to_bits()
+            );
+            assert_eq!(
+                cm.mean.to_bits(),
+                crate::fmt::parse_num(&lm.mean).to_bits()
+            );
+            assert_eq!(
+                cm.stdev.to_bits(),
+                crate::fmt::parse_num(&lm.stdev).to_bits()
+            );
+        }
+        let compact_index = select_compact_index(
+            compact_merged.len(),
+            compact_merged.iter().map(|m| {
+                let names = if m.side == 0 { lnames } else { rnames };
+                let acc = &names[m.core_off..m.core_off + m.core_len as usize];
+                (acc, m.median, m.mean, m.stdev)
+            }),
+            &p,
+        )
+        .unwrap();
+        assert_indexes_match(&legacy_index, &compact_index);
+    }
+
+    /// 边界名（/1/2 双层后缀、/3、_forward、空/空格 header、重复 acc）+
+    /// 概率过滤（max_cov 小）对拍 legacy 路径。
+    #[test]
+    fn compact_stats_pipeline_matches_legacy_edge_names_and_filtering() {
+        let p = DigiNormParams {
+            k: 4,
+            max_cov: 2.0,
+            min_cov: 1.0,
+            max_cv: 10000.0,
+            ..Default::default()
+        };
+        let fa = b">a/1/2\nACGTACGTACGTACGTACGTACGT\n\
+                   >b/3\nACGTACGTACGTACGTACGTACGT\n\
+                   >c/1\nTTTTGGGGCCCCAAAATTTTGGGGC\n\
+                   >dup/1\nAAAAAAAAAAAAAAAAAAAAAAAA\n\
+                   >dup/1\nCCCCCCCCCCCC\n\
+                   >x_forward/1\nACGTACGTACGTACGTACGTACGT\n\
+                   >  spaced head\nGGGGGGGGGGGGGGGGGGGGGGGG\n";
+        let table = stats_query_table(fa, &p);
+        let (legacy_rows, legacy_index) = legacy_single_index(fa, &p, &table);
+        let (compact_rows, compact_index) = compact_single_index(fa, &p, &table);
+        assert_compact_rows_match_legacy(&compact_rows, &legacy_rows, fa);
+        assert_indexes_match(&legacy_index, &compact_index);
+
+        // 双侧同样走边界名 merge
+        let left_fa = fa;
+        let right_fa = b">a/2\nACGTACGTACGTACGTACGTACGT\n\
+                           >b/3\nACGTACGTACGTACGTACGTACGT\n\
+                           >c/2\nTTTTGGGGCCCCAAAATTTTGGGGC\n\
+                           >dup/2\nAAAAAAAAAAAAAAAAAAAAAAAA\n\
+                           >x_forward/2\nACGTACGTACGTACGTACGTACGT\n";
+        let mut table2 = stats_query_table(left_fa, &p);
+        table2.merge_other(stats_query_table(right_fa, &p));
+        let legacy_l = sorted_stats_rows(left_fa, &table2, &p).unwrap();
+        let legacy_r = sorted_stats_rows(right_fa, &table2, &p).unwrap();
+        let legacy_merged = merge_pairs(&legacy_l, &legacy_r);
+        let legacy_final = merged_to_stats_rows(&legacy_merged);
+        let legacy_selected = select_rows(&legacy_final, &p).unwrap();
+        let legacy_index2 = index_keys(&legacy_selected);
+
+        let compact_l = sorted_stats_rows_compact(left_fa, &table2, &p).unwrap();
+        let compact_r = sorted_stats_rows_compact(right_fa, &table2, &p).unwrap();
+        let lnames = compact_l.owned_names.as_deref().unwrap_or(left_fa);
+        let rnames = compact_r.owned_names.as_deref().unwrap_or(right_fa);
+        let compact_merged =
+            merge_pairs_compact(&compact_l.rows, lnames, &compact_r.rows, rnames);
+        assert_eq!(compact_merged.len(), legacy_merged.len());
+        for (cm, lm) in compact_merged.iter().zip(&legacy_merged) {
+            let names = if cm.side == 0 { lnames } else { rnames };
+            let core = &names[cm.core_off..cm.core_off + cm.core_len as usize];
+            assert_eq!(core, lm.core.as_bytes());
+        }
+        let compact_index2 = select_compact_index(
+            compact_merged.len(),
+            compact_merged.iter().map(|m| {
+                let names = if m.side == 0 { lnames } else { rnames };
+                let acc = &names[m.core_off..m.core_off + m.core_len as usize];
+                (acc, m.median, m.mean, m.stdev)
+            }),
+            &p,
+        )
+        .unwrap();
+        assert_indexes_match(&legacy_index2, &compact_index2);
     }
 }
