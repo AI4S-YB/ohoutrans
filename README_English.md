@@ -27,7 +27,74 @@ English | **[中文](README.md)**
   - Network access to crates.io (or a configured cargo mirror) during the build.
 - **The compiled binary has zero runtime dependencies** on Rust, gcc, Perl, or Java. You can copy it to another machine with the same CPU architecture and run it directly.
 
-### Option 1: Build from source (recommended)
+### Option 1: One-command Conda deployment (easiest for beginners)
+
+ohoutrans **compiles into a single standalone binary with zero runtime dependencies**. The bundled [`environment.yml`](environment.yml) installs only what is needed *to compile it* (Rust ≥ 1.87, a C compiler, git) into an isolated Conda environment, and the install script places `ohoutrans` into that environment's `bin/`. Afterwards you just run `conda activate ohoutrans` in any terminal and invoke `ohoutrans` from any directory — no `target/release/...` paths to remember and nothing installed system-wide.
+
+Prerequisite: `conda` or `mamba` on your machine (any Miniconda / Anaconda / Miniforge installation works). If typing `conda` gives `command not found`, install Miniforge into `$HOME/miniforge3` (no root needed):
+
+```bash
+# Only needed if you have no conda at all yet:
+curl -L -O https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh
+bash Miniforge3-Linux-x86_64.sh -b -p "$HOME/miniforge3"
+source "$HOME/miniforge3/etc/profile.d/conda.sh"
+```
+
+Then, from inside the cloned repository, run one command (it creates/updates the environment, compiles, and installs into the env's `bin/`):
+
+```bash
+git clone https://github.com/shengxinzhuan/ohoutrans.git
+cd ohoutrans
+
+# Standard (uses official conda-forge):
+bash scripts/install_conda.sh
+
+# For networks in China where conda.anaconda.org is very slow (~tens of KB/s):
+# temporarily pulls conda packages from the USTC mirror WITHOUT touching ~/.condarc
+bash scripts/install_conda.sh --cn-mirror
+```
+
+On subsequent runs (for example after `git pull` to install newer code), if the `ohoutrans` environment already exists with Rust installed, the script **reuses it directly and just rebuilds/reinstalls** (no network metadata refresh, and it never prunes other tools you added to the environment). Pass `--update-env` if you explicitly want to update environment packages from `environment.yml` first. Run `bash scripts/install_conda.sh --help` to see all script options.
+
+Verify and use it:
+
+```bash
+conda activate ohoutrans
+ohoutrans --version        # should print e.g. ohoutrans 0.7.0
+
+# Run assembly directly with ohoutrans on PATH:
+ohoutrans --seqType fq --left R1.fq.gz --right R2.fq.gz \
+  --CPU 16 --max_memory 32G --output /data/results/sample
+```
+
+**Prefer to run the steps manually (or with mamba yourself)?** Identical result:
+
+```bash
+# Classic conda recommended (some mamba 2 versions solve this toolchain combo very slowly)
+conda env create -f environment.yml --strict-channel-priority
+conda activate ohoutrans
+bash scripts/install_conda.sh --in-current-env
+```
+
+To remove the environment later: `conda env remove -n ohoutrans`.
+
+**Four common Conda hiccups and how to fix them:**
+
+1. **`conda activate` fails with `CommandNotFoundError: Your shell has not been properly configured`**: your shell hasn't been initialized for conda. For the current terminal, run `source "$(conda info --base)/etc/profile.d/conda.sh"` first, then `conda activate ohoutrans`. For a permanent setup, run `conda init bash` once and open a new terminal. (The automatic `install_conda.sh` mode handles activation internally, so it doesn't hit this.)
+2. **Env creation sits on `Solving environment` for minutes (CPU at 100%)**: two usual causes — either your `~/.condarc` uses `channel_priority: flexible` (conda's default), where the multi-version gcc toolchain from `c-compiler` plus `rust` triggers heavy version backtracking; or some **mamba 2** versions are simply slow at solving this toolchain + `rust` combination. Use classic `conda` with `--strict-channel-priority` (as in the manual command above). Our one-command script uses classic `conda` and exports `CONDA_CHANNEL_PRIORITY=strict` internally by default (if you know your mamba is fast, you can opt in with `OHOUTRANS_USE_MAMBA=1 bash scripts/install_conda.sh`).
+3. **Slow or timing-out conda package downloads**: `environment.yml` uses `conda-forge` only and includes `nodefaults` (avoiding Anaconda's commercial `defaults` channel and institutional license issues). For slow official-source connections in China, just use `bash scripts/install_conda.sh --cn-mirror`. For manual `conda env create` with a mirror, add `channel_alias: https://mirrors.ustc.edu.cn/anaconda/cloud` to `~/.condarc` first and pass `--strict-channel-priority`.
+4. **Environment builds fine, but cargo hangs fetching crates.io**: Conda supplies the compiler; Rust library dependencies (`rayon`, `flate2`, etc. — all pure Rust, no system C library dependencies) come from crates.io. If crates.io is slow or blocked on your network, add a cargo registry mirror to `~/.cargo/config.toml` (create the file if missing), then rerun `bash scripts/install_conda.sh --in-current-env` to continue building (already-downloaded crates are reused):
+
+   ```toml
+   [source.crates-io]
+   replace-with = 'rsproxy-sparse'
+   [source.rsproxy-sparse]
+   registry = "sparse+https://rsproxy.cn/index/"
+   ```
+
+What is inside `environment.yml`: just four entries — `rust >=1.87` (bundles cargo on conda-forge), `c-compiler` (conda-forge gcc + sysroot, which sets `CC` on activation), `git`, and `ca-certificates`. The install script compiles and installs `ohoutrans` plus the four stage tools (`ohoutrans-kmer`, `ohoutrans-inchworm`, `ohoutrans-chrysalis`, `ohoutrans-butterfly`) into the environment's `bin/`.
+
+### Option 2: Manual cargo build (machine already has Rust ≥ 1.87)
 
 ```bash
 git clone https://github.com/shengxinzhuan/ohoutrans.git
@@ -41,7 +108,7 @@ cargo build --release --bin ohoutrans
 
 Running `cargo build --release` builds the main binary plus four standalone stage tools. Normal assembly only needs `ohoutrans`; the other four (`ohoutrans-kmer`, `ohoutrans-inchworm`, `ohoutrans-chrysalis`, `ohoutrans-butterfly`) run individual stages on their own and are mainly for testing and debugging.
 
-### Option 2: Package a tarball for another machine
+### Option 3: Package a tarball for another machine
 
 ```bash
 bash scripts/release.sh
@@ -51,11 +118,11 @@ This builds the release binaries and produces `dist/ohoutrans-<version>-<commit>
 
 ### Verify installation and get help
 
-Once built or extracted, run these two commands first to confirm the binary works and matches the version you expect:
+Once built or installed, run these two commands first to confirm the binary works and matches the version you expect (for manual cargo builds use `./target/release/ohoutrans`; Conda users with an activated environment can just type `ohoutrans`):
 
 ```bash
-./target/release/ohoutrans --version   # or -V, prints e.g. ohoutrans 0.7.0
-./target/release/ohoutrans --help      # or -h, prints full option reference and output guide
+./target/release/ohoutrans --version   # Conda users: ohoutrans --version
+./target/release/ohoutrans --help      # Conda users: ohoutrans --help
 ```
 
 `--help` writes to standard output (stdout), so `./target/release/ohoutrans --help | less` or piping into `grep` works directly. Running with no arguments, or passing an unknown flag or malformed value, exits with code 1 and prints an error on stderr pointing you to `ohoutrans --help`. On every real run startup, ohoutrans also prints the effective k-mer sequence and key settings to stderr — check those first lines to confirm your settings took effect.
@@ -369,6 +436,7 @@ A chronological (newest-first) record of major version changes, kept so users ca
   - Verified on 2M read pairs (4M reads) with all reads selected: peak VMA count stayed at **816** (limit 65,530) with ~1.79 GB peak RSS. **No root `sysctl` changes needed.** Allocation-counting regression tests now lock this in.
 - **Memory layout overhaul across the whole pipeline**: FASTA sequence parsing (flat sequence arenas), the non-redundant k-mer template table, graph construction crossover/event buffers, transcript k-mer indices in regroup, compact coverage stats rows, and read-name hash sets now store data in contiguous flat buffers instead of millions of individual `Vec<u8>` / `String` heap objects, further reducing peak memory and allocator pressure.
 - **Docs**: clarified that the default deliverable set is the de-redundant `principal.fa` alongside the full `ohoutrans.fasta`, and rewrote both READMEs from scratch around real user workflows.
+- **One-command Conda deployment**: added root `environment.yml` (`conda-forge` + `nodefaults`, installing only `rust >=1.87`, `c-compiler`, `git`, `ca-certificates`) and `scripts/install_conda.sh` — defaults to classic `conda` with strict channel priority (avoiding solver backtracking stalls seen with mamba 2 / flexible priority on this toolchain combo), compiles all five binaries, and installs them into the environment's `bin/`. Supports `--cn-mirror` (USTC mirror downloads without touching `~/.condarc`), `--in-current-env` (build into an already-activated environment), and `--update-env` (existing environments are reused by default for fast rebuilds; this flag updates packages first). Verified across all four execution paths on real Conda environments plus a real end-to-end assembly smoke run.
 - **CLI usability polish**: the main binary now supports `--help` / `-h` (full option and output summary) and `--version` / `-V`. All five release binaries (`ohoutrans` plus `ohoutrans-kmer`, `ohoutrans-inchworm`, `ohoutrans-chrysalis`, `ohoutrans-butterfly`) uniformly print `--help` / `-h` to stdout with exit code 0 and `--version` as `<binary-name> <version>` (`-V` also works for version on the four tools where `-V` is not taken; `ohoutrans-butterfly` keeps `-V` as verbosity and uses `--version` only). Fixed stale `inchworm` / `butterfly` program names in stage-tool help text; passing `--help` after a subcommand (e.g. `ohoutrans-kmer count --help`) also shows help cleanly. Also fixed a bug in `ohoutrans-chrysalis chrysalis-all` that checked for leftover arguments before reading `-multi_kmer` / `-glue_factor` / `-min_glue` / `-max_cluster_size`, causing those flags to be rejected as unknown options; they are now listed in its help text too.
 - Running main `ohoutrans` with no arguments, unknown flags, or malformed option values prints a `Run 'ohoutrans --help' for usage.` hint on stderr. Invalid `--max_memory` errors now state the "positive integer + G" format, echo the offending value and a `32G` example, and also reject `0G` and byte-count overflow (removing legacy jellyfish wording from the message); the k-mer counting stage log label changed from `Jellyfish count` to `k-mer count` (internal `.ok` checkpoint filenames are unchanged, so existing resumes keep working).
 

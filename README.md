@@ -27,7 +27,74 @@ ohoutrans 是一个用 Rust 独立实现的 RNA-seq **从头（de novo）转录�
   - 编译时能访问 crates.io 或已配置好的 cargo 镜像。
 - **编译好的程序在运行时不依赖 Rust、gcc、Perl 或 Java**，拷到同架构 Linux 机器上即可运行。
 
-### 方式一：从源码编译（推荐）
+### 方式一：用 Conda 一键部署（新手推荐）
+
+ohoutrans **编译完就是一个独立二进制，跑起来不需要任何外部依赖**。这里的 [`environment.yml`](environment.yml) 作用是把「编译它需要的工具」（Rust ≥ 1.87、C 编译器、git）一次装进一个干净的 Conda 环境里，编译脚本再把 `ohoutrans` 安装进这个环境的 `bin/`。以后每次开终端只要 `conda activate ohoutrans`，在任何目录都能直接敲 `ohoutrans`，不用记 `target/release/...` 路径，也不污染系统环境。
+
+前提：机器上已经有 `conda` 或 `mamba`（比如装过 Miniconda / Anaconda / Miniforge 的都算）。如果敲 `conda` 提示 `command not found`，先用下面 3 行装个免交互的 Miniforge（装到 `$HOME/miniforge3`，不需要 root）：
+
+```bash
+# 只在机器上完全没有 conda 时才需要跑这三行：
+curl -L -O https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-x86_64.sh
+bash Miniforge3-Linux-x86_64.sh -b -p "$HOME/miniforge3"
+source "$HOME/miniforge3/etc/profile.d/conda.sh"
+```
+
+装好后进入仓库目录，跑一条命令全自动搞定（自动建环境 + 编译 + 装进环境 `bin/`）：
+
+```bash
+git clone https://github.com/shengxinzhuan/ohoutrans.git
+cd ohoutrans
+
+# 海外 / 直连 conda-forge 快的网络用这条：
+bash scripts/install_conda.sh
+
+# 国内服务器 / 校园网直连官方源慢（几十 KB/s）时，强烈建议加 --cn-mirror：
+# 临时改用中科大 USTC 镜像下载 conda 包，不会修改你的 ~/.condarc 全局配置
+bash scripts/install_conda.sh --cn-mirror
+```
+
+脚本第二次重跑（比如 `git pull` 拉了新代码后想重装）时，如果检测到 `ohoutrans` 环境已存在且带 Rust，会**默认直接复用环境快速重编安装**（不刷网络、不删你装在环境里的其他工具）；想同时按 `environment.yml` 更新环境包时再加 `--update-env`。运行 `bash scripts/install_conda.sh --help` 可随时查看脚本全部参数。
+
+装完后验证和使用：
+
+```bash
+conda activate ohoutrans
+ohoutrans --version        # 能打印 ohoutrans 0.7.0 就说明安装成功了
+
+# 跑组装跟平时一样，直接敲 ohoutrans：
+ohoutrans --seqType fq --left R1.fq.gz --right R2.fq.gz \
+  --CPU 16 --max_memory 32G --output /data/results/sample
+```
+
+**想自己分步手动执行（或者习惯自己敲 mamba）也可以**，效果完全一样：
+
+```bash
+# 建议直接用经典 conda（mamba 2 在部分版本上对 rust+c-compiler 组合求解器回溯很慢）
+conda env create -f environment.yml --strict-channel-priority
+conda activate ohoutrans
+bash scripts/install_conda.sh --in-current-env
+```
+
+以后想卸载或删掉重来，执行 `conda env remove -n ohoutrans` 即可。
+
+**Conda 部署最容易卡住的 4 个小问题：**
+
+1. **手动敲 `conda activate` 报 `CommandNotFoundError: Your shell has not been properly configured`**：说明你的终端没做 conda 初始化。临时在当前终端解决：先运行 `source "$(conda info --base)/etc/profile.d/conda.sh"`，再 `conda activate ohoutrans`。永久解决：运行一次 `conda init bash`，然后关掉终端重开。（用上面的 `install_conda.sh` 全自动模式时脚本内部已经处理好了这一步，不会遇到这个问题。）
+2. **建环境时卡在 `Solving environment` 很久不动（CPU 100%）**：两类常见原因——一是你的 `~/.condarc` 用了 `channel_priority: flexible`（conda 默认就是 flexible），`c-compiler` 的多版本 gcc 工具链和 `rust` 依赖组合会让求解器大规模回溯；二是部分 **mamba 2** 版本对这类 gcc 工具链 + `rust` 组合的求解本身就慢。解决办法：直接用经典 `conda` 加 `--strict-channel-priority` 建环境（上面手动示例就是这么写的）。我们的一键脚本默认就是用经典 `conda` + 强制 `CONDA_CHANNEL_PRIORITY=strict`，不受你本机 `.condarc` 影响（如果你确认自己的 mamba 很快，也可以 `OHOUTRANS_USE_MAMBA=1 bash scripts/install_conda.sh` 指定用 mamba）。
+3. **拉 conda 包慢 / 超时**：`environment.yml` 固定只走 `conda-forge` 并带 `nodefaults`（避免混入 Anaconda 商业默认源导致的机构授权问题）。国内直连官方源慢，直接用 `bash scripts/install_conda.sh --cn-mirror` 最省事；如果你坚持手动建环境也想走国内镜像，可在 `~/.condarc` 里加一行 `channel_alias: https://mirrors.ustc.edu.cn/anaconda/cloud` 后再运行带 `--strict-channel-priority` 的 `conda env create`。
+4. **conda 环境建好了，但卡在 cargo 拉 Rust 依赖（crates.io）**：conda 只装编译器，Rust 的第三方库（`rayon`、`flate2` 等，都是纯 Rust 包、无系统 C 库依赖）需要从 crates.io 下载。如果国内直连 crates.io 慢或超时，给 cargo 配个国内镜像即可——在 `~/.cargo/config.toml` 写入下面几行（没有该文件就新建），然后重跑 `bash scripts/install_conda.sh --in-current-env` 接着编译（已下载好的不会重下）：
+
+   ```toml
+   [source.crates-io]
+   replace-with = 'rsproxy-sparse'
+   [source.rsproxy-sparse]
+   registry = "sparse+https://rsproxy.cn/index/"
+   ```
+
+`environment.yml` 里具体就 4 个包：`rust >=1.87`（自带 cargo）、`c-compiler`（conda-forge 的 gcc 及 sysroot，激活环境时自动设好 `CC`）、`git`、`ca-certificates`（防止集群节点 HTTPS 证书报错）。脚本会编译并把 `ohoutrans` 和 4 个阶段工具（`ohoutrans-kmer`、`ohoutrans-inchworm`、`ohoutrans-chrysalis`、`ohoutrans-butterfly`）一起装进环境的 `bin/`。
+
+### 方式二：手动 cargo 编译（机器上已有 Rust ≥ 1.87）
 
 ```bash
 git clone https://github.com/shengxinzhuan/ohoutrans.git
@@ -41,7 +108,7 @@ cargo build --release --bin ohoutrans
 
 如果想一次性把主程序和 4 个分阶段工具都编出来，用 `cargo build --release`。正常组装只需要 `ohoutrans` 这一个二进制；另外 4 个 `ohoutrans-kmer` / `ohoutrans-inchworm` / `ohoutrans-chrysalis` / `ohoutrans-butterfly` 是分阶段独立工具，主要供测试和排查问题使用。
 
-### 方式二：打包成压缩包，拷到别的机器用
+### 方式三：打包成压缩包，拷到别的机器用
 
 ```bash
 bash scripts/release.sh
@@ -51,12 +118,14 @@ bash scripts/release.sh
 
 ### 确认安装与查看帮助
 
-编译或解压后，先用这两条命令确认程序能跑、版本对得上：
+编译或安装后，先用这两条命令确认程序能跑、版本对得上（手动 cargo 编译用 `./target/release/ohoutrans`；Conda 安装的用户激活环境后直接写 `ohoutrans`）：
 
 ```bash
-./target/release/ohoutrans --version   # 或 -V，打印例如：ohoutrans 0.7.0
-./target/release/ohoutrans --help      # 或 -h，在终端打印完整参数速查和产物说明（英文）
+./target/release/ohoutrans --version   # Conda 用户换成：ohoutrans --version
+./target/release/ohoutrans --help      # Conda 用户换成：ohoutrans --help
 ```
+
+两条命令分别支持简写 `-V` 和 `-h`；`--version` 打印例如 `ohoutrans 0.7.0`，`--help` 在终端打印完整参数速查和产物说明（英文）。
 
 `--help` 输出到标准输出（stdout），可以直接 `./target/release/ohoutrans --help | less` 或配合 `grep` 查参数。不带任何参数直接运行、或者参数写错/传了不认识的参数时，程序会报错退出（退出码 1），并在 stderr 提示你运行 `ohoutrans --help` 查看用法。每次正式运行启动时，程序还会在 stderr 打印实际生效的 k 序列和关键配置，留意开头几行就能确认设置是否符合预期。
 
@@ -369,6 +438,7 @@ ohoutrans 在每个大阶段完成后会写一个 `.ok` 检查点文件（放在
   - 新增了基于计数分配器的内存分配回归测试，防止这类问题悄悄回来。
 - **全管线内存布局优化**：reads / contig 序列读取（FASTA arena）、非冗余 k-mer 模板表、图构建的交叉与事件缓冲、regroup 的转录本 k-mer 索引、去冗余统计行与名字集合等，全部改为连续内存块存储，消除百万级 `Vec<Vec<u8>>` / `String` 小对象开销，进一步压低峰值内存。
 - **文档更新**：明确默认交付就是去冗余后的 `principal.fa` 与全量 `ohoutrans.fasta` 并存（以及当前这份重写的中英 README）。
+- **新增 Conda 一键部署**：新增根目录 `environment.yml`（`conda-forge` + `nodefaults`，只装 `rust >=1.87`、`c-compiler`、`git`、`ca-certificates`）与一键脚本 `scripts/install_conda.sh`——默认用经典 `conda` + 严格 channel 优先级建环境（避免 mamba 2 / flexible 优先级在该工具链组合上求解回溯卡死）、编译 5 个二进制并安装进环境 `bin/`；支持 `--cn-mirror`（临时用中科大 USTC 镜像拉 conda 包，不改用户 `~/.condarc`）、`--in-current-env`（在已手动激活的环境里直接编译安装）和 `--update-env`（环境已存在时默认直接复用重编，加此旗标才按 yml 更新包）。已在真实 Conda 环境全分支实测并跑通端到端组装。
 - **命令行易用性补齐**：主程序新增 `--help` / `-h`（打印完整参数与产物说明）和 `--version` / `-V`；发布包内全部 5 个二进制（`ohoutrans` 与 `ohoutrans-kmer` / `ohoutrans-inchworm` / `ohoutrans-chrysalis` / `ohoutrans-butterfly`）统一支持 `--help` / `-h` 输出到 stdout 并以退出码 0 结束、`--version` 打印各自的「二进制名 + 版本号」（除 `ohoutrans-butterfly` 因 `-V` 保留作 verbosity 外，其余 4 个也支持 `-V` 查版本）。修正了阶段工具帮助文本里残留的 `inchworm` / `butterfly` 旧程序名；阶段工具在子命令后加 `--help`（如 `ohoutrans-kmer count --help`）也能正常显示帮助。同时修复了 `ohoutrans-chrysalis chrysalis-all` 因提前校验参数残留导致 `-multi_kmer` / `-glue_factor` / `-min_glue` / `-max_cluster_size` 被误报为未知参数的问题，并在其帮助文本中补全这 4 个参数说明。
 - 主程序不带参数运行，或遇到未知参数、参数值格式错误时，在 stderr 追加 `Run 'ohoutrans --help' for usage.` 提示。`--max_memory` 非法报错改为直接说明「正整数 + G」格式、回显错误输入和示例 `32G`，并顺带拒绝 `0G` 和字节数溢出输入（去掉了旧报错里残留的 jellyfish 字样）；k-mer 计数阶段日志标签从 `Jellyfish count` 改为 `k-mer count`（内部 `.ok` 断点文件名保持不变，不影响已有任务续跑）。
 

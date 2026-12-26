@@ -1,0 +1,10 @@
+name: ohoutrans
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  # ohoutrans 本身运行时零外部依赖；本环境装的是「从源码编译它」所需的全部工具。
+  - "rust >=1.87"     # 含 rustc 和 cargo（代码用到 is_multiple_of，最低需 Rust 1.87）
+  - c-compiler        # conda-forge C 编译器（Linux 下为 gcc 与配套 sysroot，激活时自动设置 CC）
+  - git               # 用于 git clone 仓库等
+  - ca-certificates   # 保证集群节点访问 crates.io 时 HTTPS 证书可用
