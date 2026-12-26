@@ -33,6 +33,202 @@ pub struct DnaSeq {
     pub seq: Vec<u8>,
 }
 
+/// 统一的只读序列集合视图（`&[DnaSeq]` / 紧凑 [DnaSeqArena] / 平铺 [SeqArena]）。
+/// 让热路径函数按泛型读取，避免为每条 read 分配独立 String/Vec
+/// （千万级 read 时这些 per-record 小分配会耗尽 `vm.max_map_count`）。
+pub trait SeqCollection: Sync {
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// 记录名（无名字的 read 集合返回空串）。
+    fn name(&self, i: usize) -> &str;
+    fn seq(&self, i: usize) -> &[u8];
+}
+
+impl SeqCollection for [DnaSeq] {
+    fn len(&self) -> usize {
+        <[DnaSeq]>::len(self)
+    }
+    fn name(&self, i: usize) -> &str {
+        &self[i].name
+    }
+    fn seq(&self, i: usize) -> &[u8] {
+        &self[i].seq
+    }
+}
+
+impl SeqCollection for Vec<DnaSeq> {
+    fn len(&self) -> usize {
+        self.len()
+    }
+    fn name(&self, i: usize) -> &str {
+        &self[i].name
+    }
+    fn seq(&self, i: usize) -> &[u8] {
+        &self[i].seq
+    }
+}
+
+impl<const N: usize> SeqCollection for [DnaSeq; N] {
+    fn len(&self) -> usize {
+        N
+    }
+    fn name(&self, i: usize) -> &str {
+        &self[i].name
+    }
+    fn seq(&self, i: usize) -> &[u8] {
+        &self[i].seq
+    }
+}
+
+impl SeqCollection for [Vec<u8>] {
+    fn len(&self) -> usize {
+        <[Vec<u8>]>::len(self)
+    }
+    fn name(&self, _i: usize) -> &str {
+        ""
+    }
+    fn seq(&self, i: usize) -> &[u8] {
+        &self[i]
+    }
+}
+
+impl SeqCollection for Vec<Vec<u8>> {
+    fn len(&self) -> usize {
+        self.len()
+    }
+    fn name(&self, _i: usize) -> &str {
+        ""
+    }
+    fn seq(&self, i: usize) -> &[u8] {
+        &self[i]
+    }
+}
+
+impl<const N: usize> SeqCollection for [Vec<u8>; N] {
+    fn len(&self) -> usize {
+        N
+    }
+    fn name(&self, _i: usize) -> &str {
+        ""
+    }
+    fn seq(&self, i: usize) -> &[u8] {
+        &self[i]
+    }
+}
+
+/// 平铺序列 arena（无名字 read 集合；`stream_fasta_records` 紧凑形态）:
+/// 所有序列字节放单一 `Vec<u8>`，`ends` 累计各记录结束偏移。
+#[derive(Debug, Default)]
+pub struct SeqArena {
+    data: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl SeqArena {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, seq: &[u8]) {
+        self.data.extend_from_slice(seq);
+        self.ends.push(self.data.len());
+    }
+
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    pub fn seq(&self, i: usize) -> &[u8] {
+        let start = if i == 0 { 0 } else { self.ends[i - 1] };
+        &self.data[start..self.ends[i]]
+    }
+
+    /// 第 i 条序列在底层缓冲区的区间（并行任务按偏移直接切片用）。
+    pub fn range(&self, i: usize) -> std::ops::Range<usize> {
+        let start = if i == 0 { 0 } else { self.ends[i - 1] };
+        start..self.ends[i]
+    }
+
+    pub fn raw(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl SeqCollection for SeqArena {
+    fn len(&self) -> usize {
+        SeqArena::len(self)
+    }
+    fn name(&self, _i: usize) -> &str {
+        ""
+    }
+    fn seq(&self, i: usize) -> &[u8] {
+        SeqArena::seq(self, i)
+    }
+}
+
+/// 紧凑 FASTA 记录集（等价 `Vec<DnaSeq>` 语义，但全部名字/序列放单一
+/// 连续 arena，`Vec<usize>` 只有累计结束偏移——每条 read 不再各有一个
+/// String + Vec 堆分配）。供 chrysalis 各阶段读全量 reads 使用。
+#[derive(Debug, Default)]
+pub struct DnaSeqArena {
+    names: Vec<u8>,
+    seqs: Vec<u8>,
+    name_ends: Vec<usize>,
+    seq_ends: Vec<usize>,
+}
+
+impl DnaSeqArena {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.seq_ends.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.seq_ends.is_empty()
+    }
+
+    pub fn name(&self, i: usize) -> &str {
+        let start = if i == 0 { 0 } else { self.name_ends[i - 1] };
+        std::str::from_utf8(&self.names[start..self.name_ends[i]])
+            .expect("header stored as valid UTF-8")
+    }
+
+    pub fn seq(&self, i: usize) -> &[u8] {
+        let start = if i == 0 { 0 } else { self.seq_ends[i - 1] };
+        &self.seqs[start..self.seq_ends[i]]
+    }
+
+    pub fn seq_range(&self, i: usize) -> std::ops::Range<usize> {
+        let start = if i == 0 { 0 } else { self.seq_ends[i - 1] };
+        start..self.seq_ends[i]
+    }
+
+    pub fn raw_seqs(&self) -> &[u8] {
+        &self.seqs
+    }
+}
+
+impl SeqCollection for DnaSeqArena {
+    fn len(&self) -> usize {
+        DnaSeqArena::len(self)
+    }
+    fn name(&self, i: usize) -> &str {
+        DnaSeqArena::name(self, i)
+    }
+    fn seq(&self, i: usize) -> &[u8] {
+        DnaSeqArena::seq(self, i)
+    }
+}
+
 /// 镜像 `vecDNAVector::Read(file, false, shortName=false, allUpper=true, ...)`。
 ///
 /// - header：以首个 token 首字符为 '>' 判定；shortName=false 时**全部**空白分隔
@@ -56,12 +252,46 @@ fn read_fasta_impl(path: impl AsRef<Path>, short_name: bool) -> Result<Vec<DnaSe
 }
 
 /// 字节版 vecDNAVector::Read（管线库层入参用：内存中的 fasta 文本）。
+/// 兼容 API: 输出 `Vec<DnaSeq>`（每条 read 两个小分配；热路径改用
+/// [`read_fasta_arena`]，无 per-record 分配）。
 pub fn read_fasta_bytes(data: &[u8], short_name: bool) -> Vec<DnaSeq> {
-    let mut out: Vec<DnaSeq> = Vec::new();
-    let mut cur: Vec<u8> = Vec::new(); // tmpVec：未 flush 的序列累计
-    let mut last_name = String::new();
-    let mut active = false; // pVec != NULL：已见过至少一条 header
+    let arena = read_fasta_arena(data, short_name);
+    let mut out = Vec::with_capacity(arena.len());
+    for i in 0..arena.len() {
+        out.push(DnaSeq {
+            name: arena.name(i).to_string(),
+            seq: arena.seq(i).to_vec(),
+        });
+    }
+    out
+}
 
+fn push_lossy_utf8(out: &mut Vec<u8>, bytes: &[u8]) {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        out.extend_from_slice(s.as_bytes());
+    } else {
+        out.extend_from_slice(String::from_utf8_lossy(bytes).as_bytes());
+    }
+}
+
+/// 字节版 vecDNAVector::Read 的紧凑形态（单 arena，无 per-record 分配）。
+/// 语义与 [`read_fasta_bytes`] 逐字段一致；`limit` = 仅解析前 N 条记录
+/// （等价 parse 后再 `truncate(N)`，但不会为后续记录付内存/分配）。
+pub fn read_fasta_arena(data: &[u8], short_name: bool) -> DnaSeqArena {
+    read_fasta_arena_limited(data, short_name, None)
+}
+
+pub(crate) fn read_fasta_arena_limited(
+    data: &[u8],
+    short_name: bool,
+    limit: Option<usize>,
+) -> DnaSeqArena {
+    let mut out = DnaSeqArena::new();
+    if limit == Some(0) {
+        return out;
+    }
+    let mut active = false; // pVec != NULL：已见过至少一条 header
+    let mut cur_seq_start = 0usize;
     for raw_line in data.split(|&b| b == b'\n') {
         let line = strip_cr(raw_line);
         // FlatFileParser 语义：token = 空白(' ' 与 '\t')分隔的非空段（mutil.cc Tokenize）
@@ -74,32 +304,36 @@ pub fn read_fasta_bytes(data: &[u8], short_name: bool) -> Vec<DnaSeq> {
         };
         if first.first() == Some(&b'>') {
             if active {
-                out.push(DnaSeq {
-                    name: std::mem::take(&mut last_name),
-                    seq: std::mem::take(&mut cur).to_ascii_uppercase(),
-                });
-            }
-            // shortName=false：余下 token 全部 '_' 连接
-            let mut name = String::from_utf8_lossy(first).into_owned();
-            if !short_name {
-                for t in tokens {
-                    name.push('_');
-                    name.push_str(&String::from_utf8_lossy(t));
+                // flush 上一条记录（原版 tmpVec/j 状态机: 空 seq 记录也会 push）
+                out.seqs[cur_seq_start..].make_ascii_uppercase();
+                out.name_ends.push(out.names.len());
+                out.seq_ends.push(out.seqs.len());
+                cur_seq_start = out.seqs.len();
+                if let Some(lim) = limit {
+                    if out.seq_ends.len() >= lim {
+                        return out;
+                    }
                 }
             }
-            last_name = name;
+            // shortName=false：余下 token 全部 '_' 连接
+            push_lossy_utf8(&mut out.names, first);
+            if !short_name {
+                for t in tokens {
+                    out.names.push(b'_');
+                    push_lossy_utf8(&mut out.names, t);
+                }
+            }
             active = true;
         } else {
             // 序列行：原版只取第一个 token（quirk，见模块文档）
-            cur.extend_from_slice(first);
+            out.seqs.extend_from_slice(first);
         }
     }
 
     if active {
-        out.push(DnaSeq {
-            name: last_name,
-            seq: cur.to_ascii_uppercase(),
-        });
+        out.seqs[cur_seq_start..].make_ascii_uppercase();
+        out.name_ends.push(out.names.len());
+        out.seq_ends.push(out.seqs.len());
     }
     out
 }
@@ -117,25 +351,32 @@ fn strip_cr(line: &[u8]) -> &[u8] {
 /// - **空序列记录终止整个流**（原版 `Next()` 返回空串 → AddData 的
 ///   `while(true)` 立即 break，后续记录全部不读）——按原样复刻。
 pub fn stream_fasta_records(data: &str) -> Vec<Vec<u8>> {
-    let mut out: Vec<Vec<u8>> = Vec::new();
-    let mut cur: Vec<u8> = Vec::new();
+    let arena = stream_fasta_arena(data);
+    (0..arena.len()).map(|i| arena.seq(i).to_vec()).collect()
+}
+
+/// [`stream_fasta_records`] 的紧凑形态（单 arena，无 per-record Vec）。
+pub fn stream_fasta_arena(data: &str) -> SeqArena {
+    let mut out = SeqArena::new();
     let mut in_record = false;
+    let mut record_start = 0usize;
     for raw in data.split('\n') {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
         if line.as_bytes().first() == Some(&b'>') {
             if in_record {
-                if cur.is_empty() {
+                if out.data.len() == record_start {
                     return out; // 空记录终止流（原版 quirk）
                 }
-                out.push(std::mem::take(&mut cur));
+                out.ends.push(out.data.len());
+                record_start = out.data.len();
             }
             in_record = true;
         } else if in_record {
-            cur.extend_from_slice(line.as_bytes());
+            out.data.extend_from_slice(line.as_bytes());
         }
     }
-    if in_record && !cur.is_empty() {
-        out.push(cur);
+    if in_record && out.data.len() > record_start {
+        out.ends.push(out.data.len());
     }
     out
 }
@@ -551,5 +792,58 @@ mod tests {
         assert_eq!(stream_fasta_records(">a\nAAAA\n>b"), vec![b"AAAA".to_vec()]);
         assert_eq!(stream_fasta_records(""), Vec::<Vec<u8>>::new());
         assert_eq!(stream_fasta_records("AAAA\nCCCC"), Vec::<Vec<u8>>::new()); // 无 header
+    }
+
+    #[test]
+    fn arena_readers_match_legacy_parsers() {
+        let cases: &[&[u8]] = &[
+            b">a1;43 total_counts: 123\nacgt\nTTTT\n>b2\nACGTNN\n",
+            b"GGGG\n\n>a x y\nACGT\n\nTT\n>b/1\nAAA\n",
+            b">a\nACGT TTTT GG\n>b\n\n>c\n\r\nAC\r",
+            b">only\nACGT\n", // 末尾换行
+            b">no_newline_after_last_seq\nACGT",
+            b"",
+        ];
+        for data in cases {
+            for short in [false, true] {
+                let legacy = read_fasta_bytes(data, short);
+                let arena = read_fasta_arena(data, short);
+                assert_eq!(arena.len(), legacy.len());
+                for (i, rec) in legacy.iter().enumerate() {
+                    assert_eq!(arena.name(i), rec.name);
+                    assert_eq!(arena.seq(i), rec.seq);
+                }
+                // limit(N) == legacy[..N]（含 N > len 与 N = 0）
+                for lim in [0usize, 1, 2, legacy.len(), legacy.len() + 3] {
+                    let a = read_fasta_arena_limited(data, short, Some(lim));
+                    let expect = &legacy[..lim.min(legacy.len())];
+                    assert_eq!(a.len(), expect.len());
+                    for (i, rec) in expect.iter().enumerate() {
+                        assert_eq!(a.name(i), rec.name);
+                        assert_eq!(a.seq(i), rec.seq);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stream_fasta_arena_matches_records_parser() {
+        for data in [
+            "GGG\n>ignored header\nacgt\nCCCC\n\n>two\nGG\n",
+            ">a\nACGT\n>b\n>c\nTTTT\n",
+            ">a\nAAAA",
+            ">a\nAAAA\n>b",
+            "",
+            "AAAA\nCCCC",
+            ">a\r\nAC\r\nGT\r\n>b\r\nTT\r\n",
+        ] {
+            let legacy = stream_fasta_records(data);
+            let arena = stream_fasta_arena(data);
+            assert_eq!(arena.len(), legacy.len());
+            for (i, rec) in legacy.iter().enumerate() {
+                assert_eq!(arena.seq(i), rec.as_slice());
+            }
+        }
     }
 }

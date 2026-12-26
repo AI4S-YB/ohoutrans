@@ -33,7 +33,11 @@ use std::collections::HashMap;
 use rayon::prelude::*;
 use trinity_common::error::CommonError;
 
-use crate::dna_vector::{compute_entropy, read_fasta_bytes, revcomp, DnaSeq};
+use crate::dna_vector::{
+    compute_entropy, read_fasta_arena_limited, revcomp, SeqCollection,
+};
+#[cfg(test)]
+use crate::dna_vector::DnaSeq;
 
 /// QuantifyGraph.cc:28 `static float MIN_KMER_ENTROPY = 1.0;`（本地于本文件，
 /// 与 GraphFromFasta 的 1.3 不同）。
@@ -180,10 +184,8 @@ pub fn quantify_graph_mem(
 ) -> Result<(String, String), CommonError> {
     let kk = p.k + 1; // 内部 25
     let t_parse = std::time::Instant::now();
-    let mut seqs = read_fasta_bytes(reads_data, true);
-    if p.max_reads > 0 {
-        seqs.truncate(p.max_reads as usize);
-    }
+    let limit = (p.max_reads > 0).then_some(p.max_reads as usize);
+    let seqs = read_fasta_arena_limited(reads_data, true, limit);
 
     let t_add = std::time::Instant::now();
     let kmers = add_kmers(&seqs, kk);
@@ -251,7 +253,7 @@ pub fn quantify_graph_mem(
                 if n1 + n2 < i32::MAX as i64 {
                     for e in &mut ids[from..] {
                         e.ori = -1;
-                        let len = seqs[e.id as usize].seq.len() as i32;
+                        let len = seqs.seq(e.id as usize).len() as i32;
                         let pos = e.start + 1;
                         // 原版 SetStart(len - pos - k + 1) = len - start - 25
                         e.start = len - pos - kk as i32 + 1;
@@ -313,12 +315,13 @@ pub fn qg_profile_enabled() -> bool {
 /// `add_kmers`（:225-235）: 全部 k-mer 入两群表（见 [`KmerTable`]）,
 /// 各群按 (键, read, pos) 排序——同 kmer 组内 (read, pos) 升序 = 生成序,
 /// 与原单一数组 + 稳定排序的收集序逐条目一致。
-fn add_kmers(seqs: &[DnaSeq], kk: usize) -> KmerTable {
+fn add_kmers<S: SeqCollection + ?Sized>(seqs: &S, kk: usize) -> KmerTable {
     let mut t = KmerTable::default();
-    for (j, s) in seqs.iter().enumerate() {
-        if s.seq.len() >= kk {
-            for i in 0..=s.seq.len() - kk {
-                let sub = &s.seq[i..i + kk];
+    for j in 0..seqs.len() {
+        let s = seqs.seq(j);
+        if s.len() >= kk {
+            for i in 0..=s.len() - kk {
+                let sub = &s[i..i + kk];
                 match pack_acgt(sub) {
                     Some(key) => t.main.push(MainEntry {
                         key,
@@ -345,9 +348,9 @@ fn add_kmers(seqs: &[DnaSeq], kk: usize) -> KmerTable {
 /// 2. lower_bound（键 = sub 完整 25 字符）起线性收集相等条目入 ids，
 ///    count = 命中数；查不到则 count 不动（原版 return -1 前不赋值）。
 ///    主/次群按 [`pack_acgt`] 归位（精确匹配下两群不交叉）。
-fn bases_to_number_count_plus(
+fn bases_to_number_count_plus<S: SeqCollection + ?Sized>(
     table: &KmerTable,
-    _seqs: &[DnaSeq],
+    _seqs: &S,
     ids: &mut Vec<Ids>,
     count: &mut i64,
     sub: &[u8],
@@ -397,7 +400,7 @@ fn bases_to_number_count_plus(
 
 /// `SortPrint`（:45-146）。输出直接追加到 `out`（graph/read 两个文件共享的
 /// 文本流由调用方拆分——见 quantify_graph）。
-fn sort_print(out: &mut String, ids: &mut [Ids], seqs: &[DnaSeq]) {
+fn sort_print<S: SeqCollection + ?Sized>(out: &mut String, ids: &mut [Ids], seqs: &S) {
     // KmerTable.h IDS::operator< ：(ori, id, start) 升序，ori=-1 组在前
     ids.sort_by_key(|e| (e.ori, e.id, e.start));
 
@@ -435,12 +438,12 @@ fn sort_print(out: &mut String, ids: &mut [Ids], seqs: &[DnaSeq]) {
                     out,
                     &line,
                     last_start > last_start_temp,
-                    &seqs[last_id as usize].seq,
+                    seqs.seq(last_id as usize),
                     last_ori == -1,
                     last_ori,
                 );
             }
-            line = format!("{}\t{start}\t{edge}\t", seqs[e.id as usize].name);
+            line = format!("{}\t{start}\t{edge}\t", seqs.name(e.id as usize));
             last_start_temp = start;
         }
         last_id = id;
@@ -455,7 +458,7 @@ fn sort_print(out: &mut String, ids: &mut [Ids], seqs: &[DnaSeq]) {
             out,
             &line,
             last_start > last_start_temp,
-            &seqs[id as usize].seq,
+            seqs.seq(id as usize),
             ori == -1,
             last_ori,
         );

@@ -1087,47 +1087,57 @@ impl KmerTxIndex {
 /// 内重复段自放大）, 全局排序分组后落 CSR; 组内转录本数 > max_kmer_tx 的键
 /// 整组丢弃。rayon 分担逐转录本窗口提取与并行排序。
 fn build_kmer_tx_index(recs: &[(String, Vec<u8>)], k: usize, max_kmer_tx: usize) -> KmerTxIndex {
-    use rayon::slice::ParallelSliceMut;
-    let kmer_tx: Vec<Vec<u64>> = recs
-        .par_iter()
-        .map(|(_, seq)| {
-            let mut v: Vec<u64> = Vec::with_capacity(seq.len().saturating_sub(k - 1));
-            if seq.len() >= k {
-                let mask = (1u64 << (2 * k as u32)) - 1;
-                let mut valid = 0usize;
-                let mut cur: u64 = 0;
-                for &c in seq {
-                    let x = match c {
-                        b'A' => 0,
-                        b'C' => 1,
-                        b'G' => 2,
-                        b'T' => 3,
-                        _ => {
-                            valid = 0;
-                            cur = 0;
-                            continue;
+    let n_tx = recs.len();
+    let chunk = (n_tx / (rayon::current_num_threads().max(1) * 4)).max(1);
+    // 按任务 fold 成平铺 pairs（scratch k-mer 缓冲跨转录本复用），避免每条
+    // 转录本各留一个 Vec<u64>（数十万转录本 × 大 Vec 会撑爆 VMA）。
+    let partials: Vec<Vec<(u64, u32)>> = (0..n_tx)
+        .into_par_iter()
+        .with_min_len(chunk)
+        .fold(
+            || (Vec::<(u64, u32)>::new(), Vec::<u64>::new()),
+            |(mut out, mut v), tx| {
+                let seq: &[u8] = &recs[tx].1;
+                v.clear();
+                if seq.len() >= k {
+                    let mask = (1u64 << (2 * k as u32)) - 1;
+                    let mut valid = 0usize;
+                    let mut cur: u64 = 0;
+                    for &c in seq {
+                        let x = match c {
+                            b'A' => 0,
+                            b'C' => 1,
+                            b'G' => 2,
+                            b'T' => 3,
+                            _ => {
+                                valid = 0;
+                                cur = 0;
+                                continue;
+                            }
+                        };
+                        cur = ((cur << 2) | x as u64) & mask;
+                        valid += 1;
+                        if valid >= k {
+                            v.push(cur);
                         }
-                    };
-                    cur = ((cur << 2) | x as u64) & mask;
-                    valid += 1;
-                    if valid >= k {
-                        v.push(cur);
                     }
                 }
-            }
-            v.sort_unstable();
-            v.dedup();
-            v
-        })
+                v.sort_unstable();
+                v.dedup();
+                out.reserve(v.len());
+                for &key in &v {
+                    out.push((key, tx as u32));
+                }
+                (out, v)
+            },
+        )
+        .map(|(out, _)| out)
         .collect();
-    let total: usize = kmer_tx.iter().map(|v| v.len()).sum();
+    let total: usize = partials.iter().map(|v| v.len()).sum();
     let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(total);
-    for (tx, kmers) in kmer_tx.iter().enumerate() {
-        for &key in kmers {
-            pairs.push((key, tx as u32));
-        }
+    for p in partials {
+        pairs.extend(p);
     }
-    drop(kmer_tx);
     pairs.par_sort_unstable();
 
     // 分组落 CSR（>max_kmer_tx 的组丢弃）

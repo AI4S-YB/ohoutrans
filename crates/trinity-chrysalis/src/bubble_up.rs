@@ -18,6 +18,8 @@ use std::collections::HashMap;
 
 use trinity_common::error::CommonError;
 
+use crate::dna_vector::SeqCollection;
+#[cfg(test)]
 use crate::dna_vector::DnaSeq;
 
 /// BubbleUpClustering.cc:26-27 静态默认；Trinity 管线实际传
@@ -149,8 +151,8 @@ fn print_seq(seq: &[u8], out: &mut String) {
 }
 
 /// BubbleUpClustering 主流程：返回 COMPONENT 块全文（stdout 等价）。
-pub fn bubble_up_clustering(
-    iworm_seqs: &[DnaSeq],
+pub fn bubble_up_clustering<S: SeqCollection + ?Sized>(
+    iworm_seqs: &S,
     weld_graph_sorted: &str,
     p: &BubbleParams,
 ) -> Result<String, CommonError> {
@@ -172,7 +174,7 @@ pub fn bubble_up_clustering(
         members.sort_unstable(); // sortvec
 
         // 长度和过滤（重复成员重复计数，复刻原版 quirk）
-        let sum: usize = members.iter().map(|&z| iworm_seqs[z].seq.len()).sum();
+        let sum: usize = members.iter().map(|&z| iworm_seqs.seq(z).len()).sum();
         if sum < p.min_contig_length {
             continue; // 整簇丢弃，不占 component 号
         }
@@ -184,9 +186,9 @@ pub fn bubble_up_clustering(
             out.push_str(&format!(
                 ">Component_{component_count} {} {z} [iworm{}]\n",
                 members.len(),
-                iworm_seqs[z].name
+                iworm_seqs.name(z)
             ));
-            print_seq(&iworm_seqs[z].seq, &mut out);
+            print_seq(iworm_seqs.seq(z), &mut out);
         }
         pool_info.push('\n');
         out.push_str(&pool_info);

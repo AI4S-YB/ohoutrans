@@ -23,7 +23,9 @@ use trinity_common::kmer::{base_to_int, kmer_to_intval, KmerId};
 /// 字节二分回退——与原版逐字节语义完全一致（原版对 N 也做字节相等匹配）。
 pub struct NonRedKmerTable {
     k: usize,
-    data: Vec<Vec<u8>>,
+    /// 所有去重后的 k-mer 紧密拼接（每条 k 字节，字典序）——替代
+    /// `Vec<Vec<u8>>` 的百万级 per-template 小分配（VMA 爆炸源）。
+    data: Vec<u8>,
     counts: Vec<i32>,
     /// 懒建哈希索引: 纯 GATC kmer 的 2bit 值 → data 下标（OnceLock 一次建成）。
     hash_idx: std::sync::OnceLock<FxHashMap<KmerId, u32>>,
@@ -56,17 +58,26 @@ impl NonRedKmerTable {
         offs.sort_unstable_by(|&a, &b| {
             flat[a as usize..a as usize + k].cmp(&flat[b as usize..b as usize + k])
         });
-        let mut data: Vec<Vec<u8>> = Vec::with_capacity(offs.len());
+        let mut uniq = 0usize;
+        let mut prev: Option<&[u8]> = None;
+        for &o in &offs {
+            let w = &flat[o as usize..o as usize + k];
+            if Some(w) != prev {
+                uniq += 1;
+                prev = Some(w);
+            }
+        }
+        let mut data: Vec<u8> = Vec::with_capacity(uniq * k);
         let mut prev: Option<&[u8]> = None;
         for &o in &offs {
             let w = &flat[o as usize..o as usize + k];
             if Some(w) == prev {
                 continue;
             }
-            data.push(w.to_vec());
+            data.extend_from_slice(w);
             prev = Some(w);
         }
-        let counts = vec![0i32; data.len()];
+        let counts = vec![0i32; uniq];
         NonRedKmerTable {
             k,
             data,
@@ -122,17 +133,26 @@ impl NonRedKmerTable {
             }
         }
         wdesc.sort_unstable_by(|&a, &b| window_of(arenas, a, k).cmp(window_of(arenas, b, k)));
-        let mut data: Vec<Vec<u8>> = Vec::with_capacity(wdesc.len());
+        let mut uniq = 0usize;
+        let mut prev: Option<&[u8]> = None;
+        for &d in &wdesc {
+            let w = window_of(arenas, d, k);
+            if Some(w) != prev {
+                uniq += 1;
+                prev = Some(w);
+            }
+        }
+        let mut data: Vec<u8> = Vec::with_capacity(uniq * k);
         let mut prev: Option<&[u8]> = None;
         for &d in &wdesc {
             let w = window_of(arenas, d, k);
             if Some(w) == prev {
                 continue;
             }
-            data.push(w.to_vec());
+            data.extend_from_slice(w);
             prev = Some(w);
         }
-        let counts = vec![0i32; data.len()];
+        let counts = vec![0i32; uniq];
         NonRedKmerTable {
             k,
             data,
@@ -141,12 +161,33 @@ impl NonRedKmerTable {
         }
     }
 
+    #[inline]
+    fn entry(&self, i: usize) -> &[u8] {
+        &self.data[i * self.k..(i + 1) * self.k]
+    }
+
+    /// 在排序平坦缓冲上二分（miss 返回插入点）。
+    #[inline]
+    fn lower_bound(&self, w: &[u8]) -> usize {
+        let n = self.counts.len();
+        let (mut lo, mut hi) = (0usize, n);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.entry(mid) < w {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
     /// 懒建 2bit 哈希索引（纯 GATC kmer; 含非 GATC 者不进索引, 由 `index`
     /// 字节二分兜底）。
     fn hash_index(&self) -> &FxHashMap<KmerId, u32> {
         self.hash_idx.get_or_init(|| {
             self.data
-                .iter()
+                .chunks_exact(self.k)
                 .enumerate()
                 .filter_map(|(i, w)| kmer_to_intval(w).ok().map(|v| (v, i as u32)))
                 .collect()
@@ -157,20 +198,20 @@ impl NonRedKmerTable {
         self.k
     }
 
-    /// 测试访问: 模板序列有序表（flat 形态等价锁用）。
+    /// 测试访问: 模板序列平坦有序表（每条 k 字节）。
     #[cfg(test)]
-    fn data_ref(&self) -> &[Vec<u8>] {
+    fn data_ref(&self) -> &[u8] {
         &self.data
     }
 
     /// 表内 k-mer 数。
     pub fn len(&self) -> usize {
-        self.data.len()
+        self.counts.len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
+        self.counts.is_empty()
     }
 
     /// 二分定位（`Index`/`BinSearch` 语义）；窗口越界（pos+k > len）视为 miss
@@ -180,8 +221,8 @@ impl NonRedKmerTable {
             return None;
         }
         let w = &seq[pos..pos + self.k];
-        let i = self.data.partition_point(|x| x.as_slice() < w);
-        if i < self.data.len() && self.data[i].as_slice() == w {
+        let i = self.lower_bound(w);
+        if i < self.counts.len() && self.entry(i) == w {
             Some(i)
         } else {
             None
@@ -191,8 +232,12 @@ impl NonRedKmerTable {
     /// 镜像 `AddData(DNAStringStreamFast &)`（cc:162-200，omp 并行版本——
     /// 本版先单线程逐窗口 +1，rayon 并行 + 原子累加在 T2 接线）：
     /// 每 read **toupper 后**逐窗口二分，命中 +1，miss 跳过。
-    pub fn add_counts_from_reads(&mut self, reads: &[Vec<u8>]) {
-        for r in reads {
+    pub fn add_counts_from_reads<R: crate::dna_vector::SeqCollection + ?Sized>(
+        &mut self,
+        reads: &R,
+    ) {
+        for ri in 0..reads.len() {
+            let r = reads.seq(ri);
             if r.len() < self.k {
                 continue;
             }
@@ -215,9 +260,12 @@ impl NonRedKmerTable {
     /// 后字节匹配语义）。read 长度 < k 的跳过语义不变。
     /// 内存（2026-09-05）: 原分块局部稠密表（每块 n×4B × collect 全保留）
     /// 在 n≈亿级时瞬时 60~100GB——改回共享原子单份计数（omp atomic 本义）。
-    pub fn add_counts_from_reads_par(&mut self, reads: &[Vec<u8>]) {
+    pub fn add_counts_from_reads_par<R: crate::dna_vector::SeqCollection + ?Sized>(
+        &mut self,
+        reads: &R,
+    ) {
         use rayon::prelude::*;
-        let n = self.data.len();
+        let n = self.counts.len();
         if n == 0 || reads.is_empty() {
             return;
         }
@@ -233,40 +281,65 @@ impl NonRedKmerTable {
         let atomic_counts: Vec<std::sync::atomic::AtomicI32> = (0..n)
             .map(|_| std::sync::atomic::AtomicI32::new(0))
             .collect();
-        let chunk = (reads.len() / (rayon::current_num_threads() * 4)).max(1);
-        reads.par_chunks(chunk).for_each(|ch| {
-            for r in ch {
-                if r.len() < k {
+        let n_reads = reads.len();
+        let chunk = (n_reads / (rayon::current_num_threads() * 4)).max(1);
+        (0..n_reads).into_par_iter().with_min_len(chunk).for_each(|ri| {
+            let r = reads.seq(ri);
+            if r.len() < k {
+                return;
+            }
+            let mut val: KmerId = KmerId::ZERO;
+            let mut run = 0usize;
+            for j in 0..r.len() {
+                match base_to_int(r[j]) {
+                    Some(v) => {
+                        val = ((val << 2) | KmerId::from(v)) & mask;
+                        run += 1;
+                    }
+                    None => {
+                        val = KmerId::ZERO;
+                        run = 0;
+                    }
+                }
+                if j + 1 < k {
                     continue;
                 }
-                let mut val: KmerId = KmerId::ZERO;
-                let mut run = 0usize;
-                for j in 0..r.len() {
-                    match base_to_int(r[j]) {
-                        Some(v) => {
-                            val = ((val << 2) | KmerId::from(v)) & mask;
-                            run += 1;
-                        }
-                        None => {
-                            val = KmerId::ZERO;
-                            run = 0;
+                if run >= k {
+                    if let Some(&i) = hidx.get(&val) {
+                        atomic_counts[i as usize]
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                } else {
+                    // 含非 GATC 窗: 大写后字节二分回退（原版语义；零分配比较）
+                    let ws = j + 1 - k;
+                    let raw = &r[ws..ws + k];
+                    let mut lo = 0usize;
+                    let mut hi = n;
+                    while lo < hi {
+                        let mid = (lo + hi) / 2;
+                        let ent = &data[mid * k..(mid + 1) * k];
+                        let less = ent
+                            .iter()
+                            .zip(raw)
+                            .map(|(a, b)| a.cmp(&b.to_ascii_uppercase()))
+                            .find(|o| o.is_ne())
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            == std::cmp::Ordering::Less;
+                        if less {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
                         }
                     }
-                    if j + 1 < k {
-                        continue;
-                    }
-                    if run >= k {
-                        if let Some(&i) = hidx.get(&val) {
-                            atomic_counts[i as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                    } else {
-                        // 含非 GATC 窗: 大写后字节二分回退（原版语义）
-                        let ws = j + 1 - k;
-                        let w: Vec<u8> =
-                            r[ws..ws + k].iter().map(|c| c.to_ascii_uppercase()).collect();
-                        let i = data.partition_point(|x| x.as_slice() < w.as_slice());
-                        if i < data.len() && data[i].as_slice() == w.as_slice() {
-                            atomic_counts[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if lo < n {
+                        let ent = &data[lo * k..(lo + 1) * k];
+                        if ent
+                            .iter()
+                            .zip(raw)
+                            .all(|(a, b)| *a == b.to_ascii_uppercase())
+                        {
+                            atomic_counts[lo]
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
                 }
@@ -279,7 +352,10 @@ impl NonRedKmerTable {
 
     /// builder 形态：`set_up_templates(...).with_read_counts(reads)`
     /// （GraphFromFasta 的 `SetUp` + `AddData` 序列）。
-    pub fn with_read_counts(mut self, reads: &[Vec<u8>]) -> Self {
+    pub fn with_read_counts<R: crate::dna_vector::SeqCollection + ?Sized>(
+        mut self,
+        reads: &R,
+    ) -> Self {
         self.add_counts_from_reads_par(reads);
         self
     }
@@ -345,9 +421,7 @@ mod tests {
         let b = NonRedKmerTable::set_up_templates_flat(&arenas, 4, false);
         assert_eq!(a.len(), b.len());
         assert_eq!(a.k(), b.k());
-        for (x, y) in a.data_ref().iter().zip(b.data_ref().iter()) {
-            assert_eq!(x, y);
-        }
+        assert_eq!(a.data_ref(), b.data_ref());
     }
 
     /// setUp：两模板窗口并集 → 字典序排序去重；counts 清零。
@@ -498,9 +572,9 @@ mod tests {
         let mut b = NonRedKmerTable::set_up_templates(&templ, 6, false);
         a.add_counts_from_reads(&reads);
         b.add_counts_from_reads_par(&reads);
-        for w in &a.data {
+        for w in a.data_ref().chunks_exact(a.k()) {
             assert_eq!(a.get_count(w, 0), b.get_count(w, 0));
         }
-        assert!(a.data.iter().any(|w| a.get_count(w, 0) > 0));
+        assert!(a.data_ref().chunks_exact(a.k()).any(|w| a.get_count(w, 0) > 0));
     }
 }

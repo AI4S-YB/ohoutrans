@@ -87,13 +87,12 @@ pub fn for_each_kmer_of<K: RollingKey>(seq: &[u8], k: usize, ds: bool, mut f: im
     }
 }
 
-/// 按记录切分 FASTA 字节流: 每条记录 = `>` header 行之后的序列字节段
-/// （到下一个行首 `>` 或文件尾），段内滤除 `\n`/`\r`（jellyfish 跨行拼接，
-/// 实测对 ">r1\nACGT\nACGTACGT\n" 按连续 12 字符滑窗）。
-/// 其余非 gatc 字符不过滤，由 for_each_kmer 按非法字符断窗。
-/// 返回 owned 记录（滤行需脱离原缓冲区）。
-pub fn split_fasta_sequences(data: &[u8]) -> Vec<Vec<u8>> {
-    let mut records: Vec<Vec<u8>> = Vec::new();
+/// 平铺版 [`split_fasta_sequences`]: 所有记录序列拼接进单一 `flat`，`ends`
+/// 是各记录累计结束偏移（记录 i = `flat[prev_end..ends[i]]`）。多行 FASTA
+/// 计数/注入热路径用它，避免百万/千万级 read 各分配一个 Vec（VMA 爆炸）。
+pub(crate) fn split_fasta_sequences_flat(data: &[u8]) -> (Vec<u8>, Vec<usize>) {
+    let mut flat: Vec<u8> = Vec::new();
+    let mut ends: Vec<usize> = Vec::new();
     let mut pos = 0;
     while pos < data.len() && data[pos] == b'>' {
         // header 行结束于 \n; 未闭合（无 \n）则该记录无序列
@@ -108,15 +107,31 @@ pub fn split_fasta_sequences(data: &[u8]) -> Vec<Vec<u8>> {
             .position(|w| w[0] == b'\n' && w[1] == b'>')
             .map_or(data.len(), |p| seq_start + p);
         // 段内滤除 \n 与 \r（对齐 jellyfish 跨行拼接），其余字节保留
-        let rec: Vec<u8> = data[seq_start..end]
-            .iter()
-            .copied()
-            .filter(|&b| b != b'\n' && b != b'\r')
-            .collect();
-        records.push(rec);
+        for &b in &data[seq_start..end] {
+            if b != b'\n' && b != b'\r' {
+                flat.push(b);
+            }
+        }
+        ends.push(flat.len());
         pos = end;
     }
-    records
+    (flat, ends)
+}
+
+/// 按记录切分 FASTA 字节流: 每条记录 = `>` header 行之后的序列字节段
+/// （到下一个行首 `>` 或文件尾），段内滤除 `\n`/`\r`（jellyfish 跨行拼接，
+/// 实测对 ">r1\nACGT\nACGTACGT\n" 按连续 12 字符滑窗）。
+/// 其余非 gatc 字符不过滤，由 for_each_kmer 按非法字符断窗。
+/// 返回 owned 记录（滤行需脱离原缓冲区）。
+pub fn split_fasta_sequences(data: &[u8]) -> Vec<Vec<u8>> {
+    let (flat, ends) = split_fasta_sequences_flat(data);
+    let mut out = Vec::with_capacity(ends.len());
+    let mut start = 0usize;
+    for end in ends {
+        out.push(flat[start..end].to_vec());
+        start = end;
+    }
+    out
 }
 
 /// 借用视图版切分（性能）: 返回各记录的 (start, end) 区间 + "是否存在多行
@@ -347,12 +362,15 @@ where
     // 会给每个 range 各建一张 cap 槽初始表, orchestrate 传入非零 per_thread
     // （~4M 槽 × 数百 range）时内存爆至数百 GB（2026-09-05 管线 OOM 实证）。
     let merged = if multiline {
-        split_fasta_sequences(data)
-            .par_iter()
+        drop(ranges);
+        let (flat, ends) = split_fasta_sequences_flat(data);
+        ends.par_iter()
+            .enumerate()
             .fold(
                 || FxHashMap::<K, u32>::with_capacity_and_hasher(cap, Default::default()),
-                |mut local, rec| {
-                    for_each_kmer_of::<K>(rec, k, ds, |key| {
+                |mut local, (i, &end)| {
+                    let start = if i == 0 { 0 } else { ends[i - 1] };
+                    for_each_kmer_of::<K>(&flat[start..end], k, ds, |key| {
                         *local.entry(key).or_insert(0) += 1;
                     });
                     local
@@ -424,13 +442,16 @@ where
     // 逐个冲刷, 不丢尾部）; multiline 记录粒度同型。with_min_len 钳任务数
     // 上界 → 缓冲内存界 = 任务数 × COUNT_FLUSH_KEYS（2026-09-05 内存战役）
     let bufs: Vec<ShardBufs<K>> = if multiline {
-        split_fasta_sequences(data)
-            .par_iter()
+        drop(ranges);
+        let (flat, ends) = split_fasta_sequences_flat(data);
+        ends.par_iter()
+            .enumerate()
             .with_min_len(COUNT_MIN_RANGES)
             .fold(
                 || ShardBufs::new(shards),
-                |mut buf, rec| {
-                    run_range(&mut buf, rec);
+                |mut buf, (i, &end)| {
+                    let start = if i == 0 { 0 } else { ends[i - 1] };
+                    run_range(&mut buf, &flat[start..end]);
                     buf
                 },
             )
@@ -594,8 +615,12 @@ pub fn inject_trusted_kmers128(
     ds: bool,
 ) -> usize {
     let mut inserted = 0usize;
-    for rec in split_fasta_sequences(trusted_fasta) {
-        for_each_kmer_of::<u128>(&rec, k, ds, |key| {
+    let (flat, ends) = split_fasta_sequences_flat(trusted_fasta);
+    let mut start = 0usize;
+    for end in ends {
+        let rec = &flat[start..end];
+        start = end;
+        for_each_kmer_of::<u128>(rec, k, ds, |key| {
             if let std::collections::hash_map::Entry::Vacant(e) = counts.entry(key) {
                 e.insert(1);
                 inserted += 1;
@@ -629,8 +654,12 @@ pub fn merge_counts<K: RollingKey>(
 /// prune_some_kmers 之前的最终表上）。返回新插入的键数（日志用）。
 pub fn inject_trusted_kmers(counts: &mut CountMap, trusted_fasta: &[u8], k: usize, ds: bool) -> usize {
     let mut inserted = 0usize;
-    for rec in split_fasta_sequences(trusted_fasta) {
-        for_each_kmer(&rec, k, ds, |key| {
+    let (flat, ends) = split_fasta_sequences_flat(trusted_fasta);
+    let mut start = 0usize;
+    for end in ends {
+        let rec = &flat[start..end];
+        start = end;
+        for_each_kmer(rec, k, ds, |key| {
             // entry().or_insert(1): 已存在（reads 已覆盖或上轮已注入）→ 不动;
             // 缺席 → count=1 占位（presence-only）。
             if let std::collections::hash_map::Entry::Vacant(e) = counts.entry(key) {

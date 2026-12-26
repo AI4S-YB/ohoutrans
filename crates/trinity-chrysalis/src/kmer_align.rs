@@ -12,7 +12,7 @@
 //! 查询 12-mer 含 N 或非法字符（小写等）→ `bases_to_number` = -1 → 该表 hits
 //! 为空 → 交集自然为空（原版同型）。
 
-use crate::dna_vector::{bases_to_number, DnaSeq};
+use crate::dna_vector::{bases_to_number, SeqCollection};
 
 /// TranslateBasesToNumber 默认 m_range = 12（KmerAlignCore.h:16）
 pub const KMER_SIZE: usize = 12;
@@ -48,16 +48,17 @@ pub struct KmerAlignCore {
 impl KmerAlignCore {
     /// 镜像 `AddData(const vecDNAVector &)`（KmerAlignCore.cc:18-24 → 三参重载
     /// min=1 且 tags 为空 → IsRepeat 恒 false → 所有窗口入表）。
-    pub fn build(seqs: &[DnaSeq]) -> Self {
+    pub fn build<S: SeqCollection + ?Sized>(seqs: &S) -> Self {
         // ---- 第一遍：计数（cc:54-86）----
         let mut counts = vec![0i32; NUM_BUCKETS];
-        for d in seqs {
-            let len = d.seq.len();
+        for j in 0..seqs.len() {
+            let seq = seqs.seq(j);
+            let len = seq.len();
             if len < KMER_SIZE {
                 continue;
             }
             for k in 0..=len - KMER_SIZE {
-                let n = bases_to_number(&d.seq, k, KMER_SIZE);
+                let n = bases_to_number(seq, k, KMER_SIZE);
                 if n >= 0 {
                     counts[n as usize] += 1;
                 }
@@ -78,13 +79,14 @@ impl KmerAlignCore {
         for c in counts.iter_mut() {
             *c = 0;
         }
-        for (j, d) in seqs.iter().enumerate() {
-            let len = d.seq.len();
+        for j in 0..seqs.len() {
+            let seq = seqs.seq(j);
+            let len = seq.len();
             if len < KMER_SIZE {
                 continue;
             }
             for k in 0..=len - KMER_SIZE {
-                let n = bases_to_number(&d.seq, k, KMER_SIZE);
+                let n = bases_to_number(seq, k, KMER_SIZE);
                 if n >= 0 {
                     let b = n as usize;
                     let idx = (offsets[b] + counts[b]) as usize;
@@ -187,6 +189,7 @@ fn merge_sort_filter(one: &[MatchRecord], two: &[MatchRecord]) -> Vec<MatchRecor
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dna_vector::DnaSeq;
 
     fn dna(name: &str, seq: &[u8]) -> DnaSeq {
         DnaSeq {
@@ -321,7 +324,8 @@ mod tests {
     /// 空 build（无 contig）可用；任意查询 → 空。
     #[test]
     fn build_empty() {
-        let core = KmerAlignCore::build(&[]);
+        let empty: Vec<DnaSeq> = Vec::new();
+        let core = KmerAlignCore::build(&empty);
         assert!(core.get_matches(b"ACGTTGCAACGTTGCAACGTTGCA").is_empty());
     }
 

@@ -27,6 +27,8 @@
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
+use crate::dna_vector::SeqCollection;
+#[cfg(test)]
 use crate::dna_vector::DnaSeq;
 use trinity_common::error::CommonError;
 
@@ -160,9 +162,9 @@ fn pct_read_mapped(max: i32, num_kmer_pos: i32) -> i32 {
 ///   提取组件号，序列用于建 25-mer 索引（count 存 bundle 行下标）；
 /// - `reads`：`read_fasta_short_names` 读入（name = 首 token 含 '>'；
 ///   本函数内部再对 name 做 formatReadNameString 变换）。
-pub fn reads_to_transcripts(
-    reads: &[DnaSeq],
-    bundles: &[DnaSeq],
+pub fn reads_to_transcripts<R: SeqCollection + ?Sized, B: SeqCollection + ?Sized>(
+    reads: &R,
+    bundles: &B,
     p: &RttParams,
 ) -> Result<RttOutput, CommonError> {
     // 打包索引：kmer(u64 2-bit) → bundle 行下标。与 NonRedKmerTable 路径
@@ -176,8 +178,9 @@ pub fn reads_to_transcripts(
         (build_kmer_index(bundles), None)
     };
 
-    let component_number_mapping: Vec<i32> =
-        bundles.iter().map(|b| component_number(&b.name)).collect();
+    let component_number_mapping: Vec<i32> = (0..bundles.len())
+        .map(|i| component_number(bundles.name(i)))
+        .collect();
 
     // read 查询循环：表只读、每 read 独立 → 显式线程池并行（`-t`）。
     // 每 read 返回 Option<(read_idx, best, pct)>，随后按 (best, read_idx)
@@ -186,15 +189,15 @@ pub fn reads_to_transcripts(
         .num_threads(p.threads.max(1))
         .build()
         .map_err(|e| CommonError::Parse(format!("cannot build RTT thread pool: {e}")))?;
+    let reads_len = reads.len();
     let assignments: Vec<Option<(usize, i32, i32)>> = pool.install(|| {
-        reads
-            .par_iter()
-            .enumerate()
+        (0..reads_len)
+            .into_par_iter()
             // 线程局部缓冲复用：toupper 副本 / revcomp 副本 / comp 命中表
             .map_init(
                 || (Vec::new(), Vec::new(), Vec::new()),
-                |(d, rc, comp), (i, r)| {
-                    query_read(i, r, &index, multi_index.as_ref(), p, d, rc, comp)
+                |(d, rc, comp), i| {
+                    query_read(i, reads.seq(i), &index, multi_index.as_ref(), p, d, rc, comp)
                 },
             )
             .collect()
@@ -209,11 +212,11 @@ pub fn reads_to_transcripts(
     for &(i, best, pct) in &mapped {
         text.push_str(&component_number_mapping[best as usize].to_string());
         text.push('\t');
-        text.push_str(&format_read_name_string(&reads[i].name));
+        text.push_str(&format_read_name_string(reads.name(i)));
         text.push('\t');
         push_int(&mut text, pct);
         text.push_str("%\t");
-        text.push_str(&String::from_utf8_lossy(&reads[i].seq));
+        text.push_str(&String::from_utf8_lossy(reads.seq(i)));
         text.push('\n');
     }
 
@@ -239,20 +242,20 @@ fn nuc_code(c: u8) -> u8 {
 /// - 表仅含大写 ACGT 窗口（no_ns 语义）；
 /// - 含非 ACGT 字节的查询窗口必然 miss（原版字节精确比较搜不到 → -1）；
 /// - 共享 k-mer 后写者赢（顺序 insert 覆写 = i 升序 set_count）。
-fn build_kmer_index(bundles: &[DnaSeq]) -> FxHashMap<u64, i32> {
-    let total: usize = bundles
-        .iter()
-        .map(|b| b.seq.len().saturating_sub(K - 1))
+fn build_kmer_index<B: SeqCollection + ?Sized>(bundles: &B) -> FxHashMap<u64, i32> {
+    let total: usize = (0..bundles.len())
+        .map(|i| bundles.seq(i).len().saturating_sub(K - 1))
         .sum();
     let mut map: FxHashMap<u64, i32> = FxHashMap::default();
     map.reserve(total);
-    for (i, b) in bundles.iter().enumerate() {
-        if b.seq.len() < K {
+    for i in 0..bundles.len() {
+        let seq = bundles.seq(i);
+        if seq.len() < K {
             continue;
         }
         let mut code = 0u64;
         let mut have = 0usize;
-        for &c in &b.seq {
+        for &c in seq {
             let v = nuc_code(c);
             if v == 4 {
                 have = 0;
@@ -272,23 +275,23 @@ fn build_kmer_index(bundles: &[DnaSeq]) -> FxHashMap<u64, i32> {
 /// 多值索引（`--rtt-multi-kmer`）: 主表首写者赢 + 冲突副表收录共享
 /// 25-mer 的**全部** bundle 下标（含首写者）。查询命中 = 主表值 + 副表
 /// 全部（无冲突 kmer 副表缺席 → 单命中, 与原版等价的"1 次 push"）。
-fn build_kmer_index_multi(
-    bundles: &[DnaSeq],
+fn build_kmer_index_multi<B: SeqCollection + ?Sized>(
+    bundles: &B,
 ) -> (FxHashMap<u64, i32>, FxHashMap<u64, Box<[i32]>>) {
-    let total: usize = bundles
-        .iter()
-        .map(|b| b.seq.len().saturating_sub(K - 1))
+    let total: usize = (0..bundles.len())
+        .map(|i| bundles.seq(i).len().saturating_sub(K - 1))
         .sum();
     let mut main: FxHashMap<u64, i32> = FxHashMap::default();
     main.reserve(total);
     let mut multi: FxHashMap<u64, Vec<i32>> = FxHashMap::default();
-    for (i, b) in bundles.iter().enumerate() {
-        if b.seq.len() < K {
+    for i in 0..bundles.len() {
+        let seq = bundles.seq(i);
+        if seq.len() < K {
             continue;
         }
         let mut code = 0u64;
         let mut have = 0usize;
-        for &c in &b.seq {
+        for &c in seq {
             let v = nuc_code(c);
             if v == 4 {
                 have = 0;
@@ -419,7 +422,7 @@ fn push_int(s: &mut String, v: i32) {
 #[allow(clippy::too_many_arguments)]
 fn query_read(
     i: usize,
-    r: &DnaSeq,
+    seq: &[u8],
     index: &FxHashMap<u64, i32>,
     multi: Option<&FxHashMap<u64, Box<[i32]>>>,
     p: &RttParams,
@@ -428,7 +431,7 @@ fn query_read(
     comp: &mut Vec<i32>,
 ) -> Option<(usize, i32, i32)> {
     d.clear();
-    d.extend(r.seq.iter().map(|&c| c.to_ascii_uppercase()));
+    d.extend(seq.iter().map(|&c| c.to_ascii_uppercase()));
     comp.clear();
     // 原版 int num_kmer_pos = d.size()-k+1（len<k 时下溢回绕；此时无窗口、
     // best 必为 -1，pct 值无意义 → 安全等价）

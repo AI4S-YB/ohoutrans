@@ -20,7 +20,7 @@ use trinity_inchworm::debruijn::graph_per_record;
 
 use crate::bubble_up::{bubble_up_clustering, BubbleParams};
 use crate::bundle::create_iworm_fasta_bundle;
-use crate::dna_vector::{read_fasta_bytes, stream_fasta_records};
+use crate::dna_vector::{read_fasta_arena, stream_fasta_arena};
 use crate::graph_from_fasta::{graph_from_fasta, sort_weld_graph, GffParams};
 use crate::pack::{
     PackIndex, PackWriter, GRAPHS_PACK, KIND_GRAPH_OUT, KIND_GRAPH_READS, KIND_GRAPH_TMP,
@@ -123,9 +123,9 @@ pub fn run_chrysalis_pipeline(
             Some(b) => String::from_utf8_lossy(b),
             None => String::from_utf8_lossy(reads_fa),
         };
-        let reads_streamed = stream_fasta_records(&reads_text);
+        let reads_streamed = stream_fasta_arena(&reads_text);
         drop(reads_text);
-        let iworm_seqs = read_fasta_bytes(iworm_fa, false);
+        let iworm_seqs = read_fasta_arena(iworm_fa, false);
         let welds = graph_from_fasta(
             &iworm_seqs,
             &reads_streamed,
@@ -168,8 +168,8 @@ pub fn run_chrysalis_pipeline(
     // 3. ReadsToTranscripts → sort
     let rtt_sorted = timed(out_dir, "rtt", || {
         println!("-running ReadsToTranscripts...");
-        let bundles = read_fasta_bytes(bundle.as_bytes(), false);
-        let reads_seqs = read_fasta_bytes(reads_fa, true);
+        let bundles = read_fasta_arena(bundle.as_bytes(), false);
+        let reads_seqs = read_fasta_arena(reads_fa, true);
         let rtt = reads_to_transcripts(
             &reads_seqs,
             &bundles,

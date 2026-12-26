@@ -48,7 +48,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::dna_vector::{read_fasta_bytes, revcomp};
+use crate::dna_vector::{read_fasta_arena, revcomp, SeqCollection};
 use crate::graph_clean::{build_adj, split_blocks, Adj, NodeLine};
 
 /// 图节点 kmer 长（FastaToDeBruijn 固定 -K 24）。
@@ -462,9 +462,9 @@ fn apply_bridge(
 }
 
 /// 单组件处理：tip 收集 → PE 配对索引 → 按权重降序缝合。
-fn process_block(
+fn process_block<'a, S: SeqCollection + ?Sized>(
     block: &mut crate::graph_clean::Block<'_>,
-    reads: &[crate::dna_vector::DnaSeq],
+    reads: &'a S,
     strand: bool,
     stats: &mut GapCloseStats,
 ) {
@@ -532,13 +532,16 @@ fn process_block(
 
     // ---- PE 配对索引（SPAdes ProcessPairedRead 的逐组件简化）----
     let mut pairs: HashMap<&str, Vec<TipHits>> = HashMap::new();
-    for r in reads {
-        let (oh, ih) = read_tip_hits(&r.seq, &index, strand);
+    for ri in 0..reads.len() {
+        let (oh, ih) = read_tip_hits(reads.seq(ri), &index, strand);
         if oh.is_empty() && ih.is_empty() {
             continue;
         }
         stats.tip_reads += 1;
-        pairs.entry(pair_key(&r.name)).or_default().push((oh, ih));
+        pairs
+            .entry(pair_key(reads.name(ri)))
+            .or_default()
+            .push((oh, ih));
     }
     // 同一 pair 的两个 mate 分落 out-tip A / in-tip B（任一 mate 在哪侧均可;
     // 同一条 read 不自配, SPAdes path1×path2 语义）
@@ -658,7 +661,7 @@ fn process_block(
 /// 不做任何修改的组件（无候选）逐字节透传。
 pub fn close_gaps_spades(text: &str, reads_fasta: &[u8], strand: bool) -> (String, GapCloseStats) {
     let mut stats = GapCloseStats::default();
-    let reads = read_fasta_bytes(reads_fasta, true);
+    let reads = read_fasta_arena(reads_fasta, true);
     let mut blocks = split_blocks(text);
     for b in &mut blocks {
         if b.lines.is_empty() {

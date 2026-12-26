@@ -20,7 +20,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rayon::prelude::*;
 
-use crate::dna_vector::{is_simple, read_fasta, revcomp, simple_halves_with, DnaSeq};
+use crate::dna_vector::{
+    is_simple, read_fasta_arena, revcomp, simple_halves_with, stream_fasta_arena, SeqArena,
+    SeqCollection,
+};
+#[cfg(test)]
+use crate::dna_vector::DnaSeq;
 use crate::kmer_align::KmerAlignCore;
 use crate::nonred_table::NonRedKmerTable;
 use trinity_common::error::CommonError;
@@ -293,10 +298,10 @@ pub fn graph_from_fasta_files(
     reads_fasta: &std::path::Path,
     p: &GffParams,
 ) -> Result<String, CommonError> {
-    let iworm = read_fasta(iworm_fasta)?;
+    let iworm = read_fasta_arena(&std::fs::read(iworm_fasta)?, false);
     let text = std::fs::read_to_string(reads_fasta)?;
     // DNAStringStreamFast 语义：首 header 前丢弃、空记录截断（dna_vector 模块）
-    let reads = crate::dna_vector::stream_fasta_records(&text);
+    let reads = stream_fasta_arena(&text);
     // reads 物化后原文不再被读——立即释放（QM4 3.9GB, 2026-09-05 内存战役）
     drop(text);
     graph_from_fasta(&iworm, &reads, p)
@@ -305,9 +310,9 @@ pub fn graph_from_fasta_files(
 /// 焊接聚类主入口。`iworm_seqs`：vecDNAVector::Read 语义读入的 contig
 /// （name 含 '>' 前缀）；`reads`：DNAStringStreamFast 流式语义的 read 集。
 /// 返回 weld 图文本（stdout 等价，行序见模块文档的确定性契约）。
-pub fn graph_from_fasta(
-    iworm_seqs: &[DnaSeq],
-    reads: &[Vec<u8>],
+pub fn graph_from_fasta<S: SeqCollection + ?Sized, R: SeqCollection + ?Sized>(
+    iworm_seqs: &S,
+    reads: &R,
     p: &GffParams,
 ) -> Result<String, CommonError> {
     let k = 24usize; // :1252-1258 强制 k=24
@@ -333,10 +338,14 @@ pub fn graph_from_fasta(
     // 近全量, 32 任务最坏叠加数 GB; revcomp 是纯函数, 共享表与逐任务缓存
     // 语义恒等, 2026-09-05 内存战役）。SS（strand）模式 RC 分支整体不走,
     // 不物化。
-    let rc_seqs: Vec<Vec<u8>> = if p.strand {
-        Vec::new()
+    let rc_seqs: SeqArena = if p.strand {
+        SeqArena::new()
     } else {
-        iworm_seqs.iter().map(|d| revcomp(&d.seq)).collect()
+        let mut a = SeqArena::new();
+        for i in 0..n {
+            a.push(&revcomp(iworm_seqs.seq(i)));
+        }
+        a
     };
 
     // ---- Phase 1（:1304-1403）：收集候选 weldmers ----
@@ -355,13 +364,22 @@ pub fn graph_from_fasta(
             .build()
             .map_err(|e| CommonError::Parse(format!("cannot build GFF thread pool: {e}")))?;
         pool.install(|| {
-            (0..n)
+            // 按连续 contig 分块构建竞技场：每块一个 flat Vec + spans Vec，
+            // 避免百万级 contig 各分配一对 Vec（VMA）。
+            const GFF_ARENA_CHUNK: usize = 4096;
+            let n_chunks = n.div_ceil(GFF_ARENA_CHUNK);
+            (0..n_chunks)
                 .into_par_iter()
-                .map(|i| {
-                    let d = &iworm_seqs[i].seq;
+                .map(|ci| {
+                    let start_i = ci * GFF_ARENA_CHUNK;
+                    let end_i = (start_i + GFF_ARENA_CHUNK).min(n);
                     let mut flat: Vec<u8> = Vec::new();
                     let mut spans: Vec<(usize, u32)> = Vec::new();
-                    if d.len() >= k {
+                    for i in start_i..end_i {
+                        let d = iworm_seqs.seq(i);
+                        if d.len() < k {
+                            continue;
+                        }
                         for j in 0..=d.len() - k {
                             let sub = &d[j..j + k];
                             // :1325-1326 Phase 1 无条件跳过 low-complexity
@@ -385,16 +403,16 @@ pub fn graph_from_fasta(
                                     // 借用共享 rc_seqs / 原序列（原逐命中
                                     // clone/revcomp 物化是分配器 churn 大户）
                                     let (dd, start): (&[u8], i64) = if rc {
-                                        let dd = &rc_seqs[c];
+                                        let dd = rc_seqs.seq(c);
                                         let start = dd.len() as i64 - m.pos as i64 - k as i64;
-                                        (dd.as_slice(), start)
+                                        (dd, start)
                                     } else {
-                                        (iworm_seqs[c].seq.as_slice(), m.pos as i64)
+                                        (iworm_seqs.seq(c), m.pos as i64)
                                     };
                                     // 双向各试一次（:1358-1365）
                                     for (a, one, b, two) in [
-                                        (d.as_slice(), j as i64, dd, start),
-                                        (dd, start, d.as_slice(), j as i64),
+                                        (d, j as i64, dd, start),
+                                        (dd, start, d, j as i64),
                                     ] {
                                         let add = weldable_kmer(a, one, b, two, k, kk);
                                         if !add.is_empty()
@@ -459,8 +477,8 @@ pub fn graph_from_fasta(
     let mut toasted: BTreeSet<usize> = BTreeSet::new();
     let mut weld_support: HashMap<String, u32> = HashMap::new();
     let mut iworm_lengths = vec![0i64; n];
-    for (i, d) in iworm_seqs.iter().enumerate() {
-        iworm_lengths[i] = d.seq.len() as i64; // :1457-1458 先于长度判断
+    for i in 0..n {
+        iworm_lengths[i] = iworm_seqs.seq(i).len() as i64; // :1457-1458 先于长度判断
     }
 
     /// 事件（应用阶段消费）: c = 命中 contig; outcome = Toast(c) 或 Weld(count)。
@@ -469,137 +487,157 @@ pub fn graph_from_fasta(
         Weld(usize, u32),
     }
 
-    let events: Vec<Vec<Ev>> = (0..n)
+    struct EventChunk {
+        events: Vec<Ev>,
+        ranges: Vec<(usize, usize)>,
+    }
+    // 按连续 contig 分块收集事件（每块一个平铺 Vec + 每 contig 区间），
+    // 避免百万级 contig 各分配一个事件 Vec；应用序仍严格为
+    // contig 升序 → 事件收集序（与原逐 contig Vec 完全等价）。
+    const GFF_EVENT_CHUNK: usize = 4096;
+    let n_chunks = n.div_ceil(GFF_EVENT_CHUNK);
+    let chunks: Vec<EventChunk> = (0..n_chunks)
         .into_par_iter()
-        .map(|i| {
-            let mut evs = Vec::new();
-            let d = &iworm_seqs[i].seq;
-            if d.len() < k {
-                return evs; // :1460-1467
-            }
-            let cov_i = coverage(&iworm_seqs[i].name);
-            for j in 0..=d.len() - k {
-                let sub = &d[j..j + k];
-                let matches_fw = core.get_matches(sub);
-                let matches_rc = if p.strand {
-                    Vec::new()
-                } else {
-                    core.get_matches(&revcomp(sub))
-                };
-                // :1485-1491 豁免：simple 且命中数 > 1（Phase 2 合取）
-                if is_simple(sub) && matches_fw.len() + matches_rc.len() > 1 {
-                    continue;
-                }
-                for (rc, matches) in [(false, &matches_fw), (true, &matches_rc)] {
-                    for m in matches.iter() {
-                        let c = m.contig as usize;
-                        if c == i {
-                            continue; // :1501-1503 / :1635-1637
-                        }
-                        // toasted 检查移到应用阶段（序等价, 见上注）
-                        let cov_c = coverage(&iworm_seqs[c].name);
-                        // :1518-1525 minCov 截断 + clamp
-                        let higher = if cov_i > cov_c { cov_i } else { cov_c };
-                        let mut min_cov = (higher * glue_factor) as i32; // (int) 截断
-                        if (min_cov as i64) < min_glue_required as i64 {
-                            min_cov = min_glue_required as i32;
-                        }
-                        if p.max_glue_required > 0 && min_cov as i64 > p.max_glue_required {
-                            min_cov = p.max_glue_required as i32;
-                        }
-
-                        let (dd, start): (&[u8], i64) = if rc {
-                            // 共享 rc_seqs（rc_cache 的等价替换, 见其定义注记）
-                            let dd = &rc_seqs[c];
-                            let start = dd.len() as i64 - m.pos as i64 - k as i64;
-                            (dd.as_slice(), start)
+        .map(|ci| {
+            let start_i = ci * GFF_EVENT_CHUNK;
+            let end_i = (start_i + GFF_EVENT_CHUNK).min(n);
+            let mut events: Vec<Ev> = Vec::new();
+            let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(end_i - start_i);
+            for i in start_i..end_i {
+                let start = events.len();
+                let d = iworm_seqs.seq(i);
+                if d.len() >= k {
+                    let cov_i = coverage(iworm_seqs.name(i));
+                    for j in 0..=d.len() - k {
+                        let sub = &d[j..j + k];
+                        let matches_fw = core.get_matches(sub);
+                        let matches_rc = if p.strand {
+                            Vec::new()
                         } else {
-                            (iworm_seqs[c].seq.as_slice(), m.pos as i64)
+                            core.get_matches(&revcomp(sub))
                         };
-
-                        // :1538-1607（FW）/ :1676-1742（RC）同型体
-                        let mut welding_count = 0u32;
-                        if p.no_glue_required {
-                            evs.push(Ev::Weld(c, 0));
-                        } else {
-                            if !p.no_welds {
-                                // `!bNoWeld && !(W1 || W2)` 短路
-                                let (ok1, _k1, c1) = weldable(
-                                    &table,
-                                    d,
-                                    j as i64,
-                                    dd,
-                                    start,
-                                    min_cov,
-                                    k,
-                                    kk,
-                                    p.disable_repeat_check,
-                                );
-                                welding_count = c1;
-                                let ok = ok1 || {
-                                    let (ok2, _k2, c2) = weldable(
-                                        &table,
-                                        dd,
-                                        start,
-                                        d,
-                                        j as i64,
-                                        min_cov,
-                                        k,
-                                        kk,
-                                        p.disable_repeat_check,
-                                    );
-                                    welding_count = c2;
-                                    ok2
-                                };
-                                if !ok {
-                                    continue; // :1561
+                        // :1485-1491 豁免：simple 且命中数 > 1（Phase 2 合取）
+                        if is_simple(sub) && matches_fw.len() + matches_rc.len() > 1 {
+                            continue;
+                        }
+                        for (rc, matches) in [(false, &matches_fw), (true, &matches_rc)] {
+                            for m in matches.iter() {
+                                let c = m.contig as usize;
+                                if c == i {
+                                    continue; // :1501-1503 / :1635-1637
                                 }
-                            }
-                            if is_shadow(d, dd, j, start as usize, k) && cov_i > 2.0 * cov_c {
-                                evs.push(Ev::Toast(c)); // :1570-1577 toast 阴影
-                            } else if encapsulates(d, dd, j as i64, start)
-                                && d.len() / 10 > dd.len() // 整数除法（:1581）
-                                && align_get_per_id(d, dd, j, start as usize, k) > TOO_SIMILAR
-                            {
-                                evs.push(Ev::Toast(c)); // :1579-1592 toast 被包含者
-                            } else if min_glue_required > 0
-                                && !is_good_coverage(cov_i, cov_c, p.min_iso_ratio)
-                            {
-                                continue; // :1594-1602
-                            } else {
-                                evs.push(Ev::Weld(c, welding_count));
+                                // toasted 检查移到应用阶段（序等价, 见上注）
+                                let cov_c = coverage(iworm_seqs.name(c));
+                                // :1518-1525 minCov 截断 + clamp
+                                let higher = if cov_i > cov_c { cov_i } else { cov_c };
+                                let mut min_cov = (higher * glue_factor) as i32; // (int) 截断
+                                if (min_cov as i64) < min_glue_required as i64 {
+                                    min_cov = min_glue_required as i32;
+                                }
+                                if p.max_glue_required > 0 && min_cov as i64 > p.max_glue_required {
+                                    min_cov = p.max_glue_required as i32;
+                                }
+
+                                let (dd, start_arg): (&[u8], i64) = if rc {
+                                    // 共享 rc_seqs（rc_cache 的等价替换, 见其定义注记）
+                                    let dd = rc_seqs.seq(c);
+                                    let start = dd.len() as i64 - m.pos as i64 - k as i64;
+                                    (dd, start)
+                                } else {
+                                    (iworm_seqs.seq(c), m.pos as i64)
+                                };
+
+                                // :1538-1607（FW）/ :1676-1742（RC）同型体
+                                let mut welding_count = 0u32;
+                                if p.no_glue_required {
+                                    events.push(Ev::Weld(c, 0));
+                                } else {
+                                    if !p.no_welds {
+                                        // `!bNoWeld && !(W1 || W2)` 短路
+                                        let (ok1, _k1, c1) = weldable(
+                                            &table,
+                                            d,
+                                            j as i64,
+                                            dd,
+                                            start_arg,
+                                            min_cov,
+                                            k,
+                                            kk,
+                                            p.disable_repeat_check,
+                                        );
+                                        welding_count = c1;
+                                        let ok = ok1 || {
+                                            let (ok2, _k2, c2) = weldable(
+                                                &table,
+                                                dd,
+                                                start_arg,
+                                                d,
+                                                j as i64,
+                                                min_cov,
+                                                k,
+                                                kk,
+                                                p.disable_repeat_check,
+                                            );
+                                            welding_count = c2;
+                                            ok2
+                                        };
+                                        if !ok {
+                                            continue; // :1561
+                                        }
+                                    }
+                                    if is_shadow(d, dd, j, start_arg as usize, k) && cov_i > 2.0 * cov_c {
+                                        events.push(Ev::Toast(c)); // :1570-1577 toast 阴影
+                                    } else if encapsulates(d, dd, j as i64, start_arg)
+                                        && d.len() / 10 > dd.len() // 整数除法（:1581）
+                                        && align_get_per_id(d, dd, j, start_arg as usize, k) > TOO_SIMILAR
+                                    {
+                                        events.push(Ev::Toast(c)); // :1579-1592 toast 被包含者
+                                    } else if min_glue_required > 0
+                                        && !is_good_coverage(cov_i, cov_c, p.min_iso_ratio)
+                                    {
+                                        continue; // :1594-1602
+                                    } else {
+                                        events.push(Ev::Weld(c, welding_count));
+                                    }
+                                }
                             }
                         }
                     }
                 }
+                ranges.push((start, events.len()));
             }
-            evs
+            EventChunk { events, ranges }
         })
         .collect();
+    let total_events: usize = chunks.iter().map(|c| c.events.len()).sum();
     if std::env::var_os("GFF_PROFILE").is_some() {
         eprintln!(
             "[gff] phase2_collect: {:?}, events {} 条, {}",
             __t.elapsed(),
-            events.iter().map(|e| e.len()).sum::<usize>(),
+            total_events,
             mem_dbg()
         );
     }
 
     // 串行应用（严格按收集序 = 原迭代序）
-    for (i, evs) in events.iter().enumerate() {
-        for ev in evs {
-            match ev {
-                Ev::Toast(c) => {
-                    if toasted.contains(c) {
-                        continue; // :1505-1508 / :1640-1643（时序等价于原版前置检查）
+    for (ci, chunk) in chunks.iter().enumerate() {
+        let base_i = ci * GFF_EVENT_CHUNK;
+        for (ri, &(lo, hi)) in chunk.ranges.iter().enumerate() {
+            let i = base_i + ri;
+            for ev in &chunk.events[lo..hi] {
+                match ev {
+                    Ev::Toast(c) => {
+                        if toasted.contains(c) {
+                            continue; // :1505-1508 / :1640-1643（时序等价于原版前置检查）
+                        }
+                        toasted.insert(*c);
                     }
-                    toasted.insert(*c);
-                }
-                Ev::Weld(c, cnt) => {
-                    if toasted.contains(c) {
-                        continue;
+                    Ev::Weld(c, cnt) => {
+                        if toasted.contains(c) {
+                            continue;
+                        }
+                        add_reciprocal_iworm_link(&mut pools, &mut weld_support, i, *c, *cnt);
                     }
-                    add_reciprocal_iworm_link(&mut pools, &mut weld_support, i, *c, *cnt);
                 }
             }
         }
@@ -1012,9 +1050,10 @@ mod tests {
         let c0 = [head, mid].concat();
         let c1 = [mid, tail].concat();
         let iworm = vec![mkseq(">a0;100", &c0), mkseq(">a1;100", &c1)];
+        let no_reads: Vec<Vec<u8>> = Vec::new();
         let out = graph_from_fasta(
             &iworm,
-            &[],
+            &no_reads,
             &GffParams {
                 no_glue_required: true,
                 ..GffParams::default()
