@@ -23,10 +23,29 @@ fn main() {
         libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, 0);
     }
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    // 元信息旗标先于参数校验处理，支持 `ohoutrans --help` 以及任意参数组合中的 --help。
+    if argv.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{}", ohoutrans::args::help_text());
+        return;
+    }
+    if argv.iter().any(|a| a == "--version" || a == "-V") {
+        println!("ohoutrans {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if argv.is_empty() {
+        eprintln!(
+            "Usage: ohoutrans --seqType <fq|fa> (--left R1 --right R2 | --single SE) --max_memory <NG> --output <path> [options]\n\
+             Run 'ohoutrans --help' for the full option list."
+        );
+        std::process::exit(1);
+    }
     let args = match ohoutrans::parse_args(&argv) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("{}", e.msg);
+            if e.usage {
+                eprintln!("Run 'ohoutrans --help' for usage.");
+            }
             std::process::exit(1);
         }
     };

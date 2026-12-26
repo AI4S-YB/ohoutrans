@@ -20,8 +20,26 @@ use ohoutrans_kmer::diginorm::{run, DigiNormParams, ReadsInput};
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+const USAGE: &str = "\
+用法: ohoutrans-kmer <count|coverage-stats|diginorm> [参数]
+  count --reads in.fa [-K 25] [--canonical] [--min-count 1] [-o out.fa]
+  coverage-stats --reads reads.fa --kmers dump.fa [-K 25] [--SS] [-o out.tsv]
+  diginorm (--left l.fq --right r.fq | --single s.fq) -o outdir \\
+          [--SS_lib_type F|R|RF|FR] [--max_cov 200] [--min_cov 1] [--max_CV 10000] [-K 25]
+选项:
+  -h, --help      打印本帮助并退出
+  -V, --version   打印版本号并退出";
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{USAGE}");
+        return;
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("ohoutrans-kmer {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     let cmd = args.first().cloned().unwrap_or_default();
     // 空参数时 get(1..) 返回 None，不能直接切片 [1..]（会 panic 而非打印用法）
     let rest = args.get(1..).unwrap_or(&[]);
@@ -30,13 +48,10 @@ fn main() {
         "coverage-stats" => run_cli(cmd_coverage_stats(rest)),
         "diginorm" => run_cli(cmd_diginorm(rest)),
         _ => {
-            eprintln!("用法: ohoutrans-kmer <count|coverage-stats|diginorm> [参数]");
-            eprintln!("  count --reads in.fa [-K 25] [--canonical] [--min-count 1] [-o out.fa]");
-            eprintln!(
-                "  coverage-stats --reads reads.fa --kmers dump.fa [-K 25] [--SS] [-o out.tsv]"
-            );
-            eprintln!("  diginorm (--left l.fq --right r.fq | --single s.fq) -o outdir \\");
-            eprintln!("          [--SS_lib_type F|R|RF|FR] [--max_cov 200] [--min_cov 1] [--max_CV 10000] [-K 25]");
+            if !cmd.is_empty() {
+                eprintln!("Error, unknown subcommand: {cmd}");
+            }
+            eprintln!("{USAGE}");
             2
         }
     };

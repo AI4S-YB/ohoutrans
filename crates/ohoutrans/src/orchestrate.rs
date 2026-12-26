@@ -868,7 +868,8 @@ fn run_count_and_inchworm(
     args: &OhoutransArgs,
     trusted: Option<&Path>,
 ) -> Result<PathBuf, CommonError> {
-    // ---- jellyfish 计数（L2584-2632）----
+    // ---- k-mer 计数 ----
+    // 断点文件名保留 `.jellyfish_count.*.ok` 旧名以兼容已有断点续跑，日志文案统一用 k-mer count。
     let count_ok = round_dir.join(format!(
         ".jellyfish_count.{k}.mincov{}.{SR_FLAG}.ok",
         args.min_kmer_count
@@ -886,7 +887,7 @@ fn run_count_and_inchworm(
         "kmer_count",
         || -> Result<Option<RoundCounts>, CommonError> {
             if !checkpoint_exists(&count_ok) {
-                eprintln!("-- ohoutrans | Jellyfish count (K={k})");
+                eprintln!("-- ohoutrans | k-mer count (K={k})");
                 // 硬护栏: target_fa 整读进内存 + 计数哈希。
                 if let Some(msg) =
                     memory_guard_error(args.max_memory, file_len(target_fa), "k-mer counting")

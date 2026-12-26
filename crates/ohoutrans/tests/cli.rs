@@ -465,3 +465,64 @@ fn prep_both_fa_size_mismatch_rebuilds() {
     let r = read(&out.join("right.fa"));
     assert_eq!(read(&target), format!("{l}{r}"));
 }
+
+// ---- 二进制入口元信息旗标与错误提示集成测试 ----
+
+fn run_ohoutrans(args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_ohoutrans"))
+        .args(args)
+        .output()
+        .expect("spawn ohoutrans binary")
+}
+
+#[test]
+fn bin_help_flags_exit_zero_and_print_usage() {
+    for flags in [
+        &["--help"][..],
+        &["-h"][..],
+        &["--seqType", "fq", "--help"][..],
+    ] {
+        let out = run_ohoutrans(flags);
+        assert!(out.status.success(), "{flags:?} should exit 0");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.contains("Usage:"));
+        assert!(stdout.contains("--multi-k"));
+        assert!(stdout.contains("principal.fa"));
+        assert!(stdout.contains(env!("CARGO_PKG_VERSION")));
+    }
+}
+
+#[test]
+fn bin_version_flags_print_package_version() {
+    for flag in ["--version", "-V"] {
+        let out = run_ohoutrans(&[flag]);
+        assert!(out.status.success(), "{flag} should exit 0");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(stdout.trim(), format!("ohoutrans {}", env!("CARGO_PKG_VERSION")));
+    }
+}
+
+#[test]
+fn bin_empty_and_bad_args_point_to_help_without_jellyfish_text() {
+    // 无参数：exit 1 + stderr 给 Usage 与 --help 指引
+    let out = run_ohoutrans(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("Usage:"));
+    assert!(stderr.contains("ohoutrans --help"));
+
+    // 未知参数：保留原错误并附 --help 提示
+    let out = run_ohoutrans(&["--seqType", "fq", "--single", "a.fq", "--max_memory", "1G", "--output", "o", "--no_bowtie"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("do not understand option"));
+    assert!(stderr.contains("Run 'ohoutrans --help' for usage."));
+
+    // 非法 --max_memory：错误文案不含 jellyfish 残留且给出合法示例
+    let out = run_ohoutrans(&["--seqType", "fq", "--single", "a.fq", "--max_memory", "1.5G", "--output", "o"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("1.5G"), "stderr echoes bad value: {stderr}");
+    assert!(stderr.contains("32G"));
+    assert!(!stderr.to_lowercase().contains("jellyfish"));
+}

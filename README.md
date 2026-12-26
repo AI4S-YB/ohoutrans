@@ -2,169 +2,450 @@
 
 **[English](README_English.md)** | 中文
 
-**ohoutrans** 是一个独立实现的 Rust RNA-Seq de novo 转录组组装器，面向双端/单端短读长数据，覆盖 reads 归一化、多 k-mer 迭代组装、k-mer 图构建与简化、路径搜索、转录本输出和去冗余交付的完整流程。核心算法与数据结构均为项目原生实现，端到端单一二进制，无需 Perl/Java/C++ 运行时，也不依赖 jellyfish / seqtk / ParaFly / Butterfly.jar。
+ohoutrans 是一个用 Rust 独立实现的 RNA-seq **从头（de novo）转录组组装器**。给它双端或单端短读长测序数据，它用一个程序跑完从 reads 归一化、组装到转录本输出的全部流程，并且默认多做一步去冗余，直接给你一份「每个基因家族一条代表」的序列集。
 
-## 用法
+**主要特点**
+
+- **一个二进制跑到底**：不需要 Perl、Java，也不需要额外安装 jellyfish、bowtie、salmon、seqtk 等外部工具。
+- **默认多 k（multi-k）组装**：按你的读长自动挑选合适的 k-mer 组合，兼顾低表达区域和复杂可变剪接区域，通常不需要手动调 K。
+- **组装 + 去冗余一次完成**：既输出包含所有 isoform 的完整转录本集，也输出去冗余后的代表转录本集，拿来就能做下游分析。
+- **扛得住大规模数据**：千万级 reads 归一化不会因系统映射数（`vm.max_map_count`）耗尽而报 `ENOMEM` 崩溃，普通用户直接跑，**不需要 root 改内核参数**。
+- **支持断点续跑**：中断了重跑同一条命令，已经完成的阶段会自动跳过。
+
+> 仓库地址：https://github.com/shengxinzhuan/ohoutrans
+
+---
+
+## 安装与编译
+
+### 环境要求
+
+- **操作系统**：Linux（x86_64 为主力平台）。运行阶段不需要 root 权限。
+- **编译工具链**（仅从源码编译时需要）：
+  - Rust **1.87 或更新**的稳定版工具链（含 cargo），建议直接用 [rustup](https://rustup.rs/) 装最新 stable；
+  - 一个 C 编译器（`gcc` 或 `clang`）——内置的 mimalloc 内存分配器需要编译一小段自带的 C 代码；
+  - 编译时能访问 crates.io 或已配置好的 cargo 镜像。
+- **编译好的程序在运行时不依赖 Rust、gcc、Perl 或 Java**，拷到同架构 Linux 机器上即可运行。
+
+### 方式一：从源码编译（推荐）
 
 ```bash
-cargo build --release
-target/release/ohoutrans \
-  --seqType fq --left reads.left.fq.gz --right reads.right.fq.gz \
-  --CPU 8 --max_memory 2G --output out
-# 产出: out.ohoutrans.fasta + out.ohoutrans.fasta.gene_trans_map
-#        + out.ohoutrans.principal.fa + out.ohoutrans.family_map（去冗余交付链, 默认开）
+git clone https://github.com/shengxinzhuan/ohoutrans.git
+cd ohoutrans
+
+# 只编译主程序 ohoutrans（最常用、最快）
+cargo build --release --bin ohoutrans
+
+# 编译产物在：target/release/ohoutrans
 ```
 
-### 默认产物说明（组装 + 去冗余一条链，v0.7.0 起）
+如果想一次性把主程序和 4 个分阶段工具都编出来，用 `cargo build --release`。正常组装只需要 `ohoutrans` 这一个二进制；另外 4 个 `ohoutrans-kmer` / `ohoutrans-inchworm` / `ohoutrans-chrysalis` / `ohoutrans-butterfly` 是分阶段独立工具，主要供测试和排查问题使用。
 
-**注意：默认流程产出的交付结果就是去过冗余的。** 一次运行在 `--output` 旁产出四个文件：
+### 方式二：打包成压缩包，拷到别的机器用
 
-| 文件 | 内容 | 什么时候用 |
+```bash
+bash scripts/release.sh
+```
+
+脚本会编译 release 版本并生成 `dist/ohoutrans-<版本号>-<提交哈希>-<平台>.tar.gz`（附带 sha256 校验文件）。把它拷到目标 Linux 机器上解压后直接运行包里的 `bin/ohoutrans` 即可。
+
+### 确认安装与查看帮助
+
+编译或解压后，先用这两条命令确认程序能跑、版本对得上：
+
+```bash
+./target/release/ohoutrans --version   # 或 -V，打印例如：ohoutrans 0.7.0
+./target/release/ohoutrans --help      # 或 -h，在终端打印完整参数速查和产物说明（英文）
+```
+
+`--help` 输出到标准输出（stdout），可以直接 `./target/release/ohoutrans --help | less` 或配合 `grep` 查参数。不带任何参数直接运行、或者参数写错/传了不认识的参数时，程序会报错退出（退出码 1），并在 stderr 提示你运行 `ohoutrans --help` 查看用法。每次正式运行启动时，程序还会在 stderr 打印实际生效的 k 序列和关键配置，留意开头几行就能确认设置是否符合预期。
+
+发布包 `bin/` 里的另外 4 个阶段工具（`ohoutrans-kmer`、`ohoutrans-inchworm`、`ohoutrans-chrysalis`、`ohoutrans-butterfly`）也都支持 `--help` / `-h` 和 `--version`（例如 `ohoutrans-kmer --version` 打印 `ohoutrans-kmer 0.7.0`）。**唯一例外**：`ohoutrans-butterfly` 里 `-V` 已经被日志详细级别参数占用（如 `-V 10`），所以它看版本请用 `--version`；其余 4 个（含主程序）用 `-V` 或 `--version` 都可以。
+
+---
+
+## 快速上手
+
+### 1. 双端测序数据（最常见）
+
+```bash
+./target/release/ohoutrans \
+  --seqType fq \
+  --left sample_R1.fq.gz \
+  --right sample_R2.fq.gz \
+  --CPU 16 \
+  --max_memory 32G \
+  --output /data/results/sample
+```
+
+### 2. 单端测序数据
+
+```bash
+./target/release/ohoutrans \
+  --seqType fq \
+  --single sample.fq.gz \
+  --CPU 8 \
+  --max_memory 16G \
+  --output /data/results/sample_se
+```
+
+### 3. 同一文库分成多个文件 / 链特异性文库
+
+如果同一个文库拆成了多个测序文件（例如分多个 lane 测序），直接拼在逗号后一起传；链特异性文库加上 `--SS_lib_type`：
+
+```bash
+# 多个双端文件合并：用英文逗号分隔，前后不要加空格；左右文件顺序要一一对应
+./target/release/ohoutrans \
+  --seqType fq \
+  --left lane1_R1.fq.gz,lane2_R1.fq.gz \
+  --right lane1_R2.fq.gz,lane2_R2.fq.gz \
+  --SS_lib_type RF \
+  --CPU 16 \
+  --max_memory 64G \
+  --output /data/results/merged
+```
+
+- **输入格式**：`--seqType fq`（FASTQ）或 `--seqType fa`（FASTA）。gzip 压缩与否会自动识别（按文件内容判断，不看后缀名），`.gz` 和普通文本都可以直接传。
+- **链特异性 `--SS_lib_type`**：
+  - 双端只能填 `FR` 或 `RF`；单端只能填 `F` 或 `R`；填错组合会直接报错。
+  - 双端 `RF` 会把 R1 反向互补、`FR` 会把 R2 反向互补，统一到同一转录方向。
+  - 不确定文库是不是链特异性的，**不要填**，默认按非链特异性处理。
+
+### 从其他组装流程迁移过来的用户，请先避开这 4 个坑
+
+1. **`--max_memory` 必须写，而且只接受「正整数 + G」**：例如 `32G`、`64G`（大小写 `g` 都行，按 1024³ 字节算）。写 `0G`、`1.5G`、`16000M` 都会报错，报错会给出合法示例并提示你看 `--help`。它是内存预算护栏，不是操作系统的硬性内存封顶（详见[常见问题](#常见问题与边界)）。
+2. **不要顺手加 `--no_bowtie`、`--no_salmon`、`--JM` 这类参数**：ohoutrans 本来就不调用 bowtie 或 salmon，也不需要外部 k-mer 计数器的内存预分配参数。传了不认识的参数会直接报 `do not understand option: ...` 并退出（退出码 1），不会开始计算。
+3. **指定单个 k 值用 `--KMER_SIZE`，不是 `-K`**：而且只给 `--KMER_SIZE` 会自动进入单 k 模式（带一条提示警告），具体规则见[k 值怎么选](#k-值怎么选)。
+4. **看清输出文件的位置**：最终结果写在 `--output` 路径的**同级目录**、以 `--output` 全名为前缀，而不是全部塞进 `--output` 文件夹里。下面详细说明。
+
+---
+
+## 输出文件
+
+假设你的命令里写的是 `--output /data/results/sample`，运行结束后会用到下面这些文件：
+
+**注意路径**：`/data/results/sample/` 这个目录会被创建，但默认情况下主要产物不在它里面，而是在它旁边的 `/data/results/` 下，名字前面带着 `sample.`：
+
+| 文件（都在 `--output` 同级目录） | 里面是什么 | 什么时候用它 |
 |---|---|---|
-| `out.ohoutrans.principal.fa` | **去冗余交付集（默认推荐）**：严格家族拆分后每家族一条代表转录本（reads 支持度选代表 + 代表长 ≥500 且 read 票数 ≥10 截断） | 基因集统计、BUSCO、功能注释、提交入库等"每基因一条"口径 |
-| `out.ohoutrans.fasta` | 全量转录本（全部 isoform/旁系候选，未去冗余） | 定量、差异表达等需要完整 isoform 集合的下游 |
-| `out.ohoutrans.family_map` | 全量转录本 → 家族（rgXXXXXX）映射 | 从交付集代表回溯其家族全部成员 |
-| `out.ohoutrans.fasta.gene_trans_map` | 组装组件 → 转录本映射 | 兼容常规下游工具 |
+| `sample.ohoutrans.principal.fa` | **去冗余代表集（默认推荐）**。把同一基因内高度相似的转录本归为一个家族（编号 `rg000001`、`rg000002`……），参考原始 reads 的支持度为每个家族挑出最可靠的一条代表序列，并且默认只保留**长度 ≥ 500 bp 且 read 得票数 ≥ 10** 的代表 | 做基因集统计、BUSCO 完整性评估、功能注释、基因家族分析、提交序列入库等「希望每个基因/家族一条代表」的场景 |
+| `sample.ohoutrans.fasta` | **完整转录本全集（未去冗余）**。包含组装出的全部转录本，保留各种可变剪接 isoform 和旁系同源候选，不做家族合并和长度/票数过滤 | 建索引做表达定量、差异表达分析、可变剪接分析等**需要完整 isoform 集合**的场景 |
+| `sample.ohoutrans.family_map` | 家族与成员的对照表（TSV 文本，两列用 Tab 分隔：第一列 `家族ID`，第二列 `转录本名`；例如第一列 `rg000001`、第二列 `c0_g1_i1`）。覆盖全集里的每一条转录本 | 想知道某个 `principal.fa` 里的代表序列对应全集里的哪些转录本时查它。代表序列名形如 `rg000001_c0_g1_i1`：前缀 `rg000001` 是家族 ID，下划线后面的部分就是 `family_map` 和全集里的转录本名 |
+| `sample.ohoutrans.fasta.gene_trans_map` | 基因（组装组件）与转录本的对照表（TSV 文本，两列用 Tab 分隔：第一列 `基因ID`，第二列 `转录本名`；例如第一列 `c0_g1`、第二列 `c0_g1_i1`） | 按基因归类统计 isoform 数量、做基因层面的汇总 |
 
-只想要经典行为（纯组装、不去冗余）：加 `--no-regroup`，只产出 `ohoutrans.fasta` + `gene_trans_map` 两个文件。
+补充几点：
 
-常用参数：
+- **为什么 `ohoutrans.fasta` 不是去冗余后的结果？** 为了命名直观稳定：主文件 `*.ohoutrans.fasta` 固定装全量转录本，去冗余结果放在旁边的 `*.ohoutrans.principal.fa`。所以**想找「默认交付的去冗余代表集」，请认准 `principal.fa`**，别拿错主文件名。`principal.fa` 和 `family_map` 的回溯也依赖全集里的原始转录本名，建议两个文件都保留。
+- **如果你要的是经典的不去冗余行为**：加 `--no-regroup` 重跑，只产出 `sample.ohoutrans.fasta` 和 `sample.ohoutrans.fasta.gene_trans_map` 两个文件。
+- **加 `--no-regroup` 只组装、不去冗余**：只产出 `sample.ohoutrans.fasta` 和 `sample.ohoutrans.fasta.gene_trans_map` 两个文件。
+- **主流程跑完后还会在控制台打印一行 regroup 统计**：包括总转录本数、拆出了多少个家族、多少条代表因长度/票数门槛没进 `principal.fa`。看到代表数比全集少很多，先想想是不是默认的 500 bp / 10 票门槛过滤掉了，而不是组装丢了。
 
-| 参数 | 说明 |
+---
+
+## 去冗余（regroup）怎么调
+
+去冗余在组装出全集之后自动进行，默认规则是「家族拆分 + 原始 reads 投票选代表 + 500 bp / 10 票门槛」。
+
+常见调整场景：
+
+| 你的需求 | 参数写法 |
 |---|---|
-| `--seqType fq\|fa` | 输入类型（`.gz` 自动解压） |
-| `--left/--right` | PE reads（逗号分隔多文件）；`--single` 为 SE |
-| `--SS_lib_type F\|R\|RF\|FR` | 链特异性库（RF/FR = PE） |
-| `--CPU/--max_memory` | 线程数 / 内存上限护栏 |
-| `--KMER_SIZE`（别名 `__KMER_SIZE`，默认 25） | 主 k-mer 大小；单独给出（无 `--multi-k`/`--no-multi-k`）= 隐式单 k 模式并打印提示警告 |
-| `--multi-k auto\|k1,k2,...`（扩展，**默认 auto**） | 多 k 迭代 + trusted contig 注入；`auto` 按读长公式选 k（RL=76 → [29,37]），显式列表须严格递升且 k∈[15,63] |
-| `--no-multi-k`（扩展） | 回退 classic 单 k（k = `--KMER_SIZE` 值）；与显式 `--multi-k` 互斥 |
-| `--min_kmer_cov`（别名 `--min_kmer_count`） | k-mer 计数下限 |
-| `--normalize_max_read_cov` / `--no_normalize_reads` | 归一化上限 / 跳过归一化 |
-| `--bfly_stack_mb` | 路径搜索工作线程栈上限（默认 256 MB） |
-| `--path-engine classic\|gtasm\|rnaspades`（扩展，默认 classic） | butterfly 组件的路径引擎；`gtasm` = GT 边打分（GTW1 权重）× GTasm 式解码 × 原始 reads 边支持（只在 k=25 图上验证过：未显式 `--multi-k` 时强制单 k 并警告，显式 `--multi-k` 可强制组合） |
-| `--gt-weights <path>`（扩展） | gtasm 引擎的 GTW1 模型权重（`--path-engine gtasm` 时必填） |
-| `--no-gtasm-visited-walk`（扩展） | 关闭 gtasm 解码的 visited 穿越（默认开：walk 可穿越已 visited 节点救回共享外显子的弱势 isoform，完全重复产出自动丢弃）；给此旗标回退基础遍历语义 |
-| `--no_cleanup` | 保留中间产物（both.fa / left.fa / right.fa、归一化 norm.fq 等；位置在 scratch 目录） |
-| `--no-regroup`（扩展） | 关闭输出层去冗余交付链（**默认开**：严格家族拆分 + reads 支持度代表 + principal 截断 len≥500/supp≥10，落 `*.principal.fa`/`*.family_map` 侧车，主 fasta 不动；`--principal-min-len/--principal-min-supp` 调档，显式 0/0 关截断门） |
-| `--scratch <dir>` | 中间产物写到 `<scratch>/<output 目录名>/`（显式指定时不做空间检查） |
+| 完全关闭去冗余，只要经典组装结果 | `--no-regroup` |
+| 觉得 `principal.fa` 里序列太少，想保留更多短代表/低支持代表 | 例如 `--principal-min-len 200 --principal-min-supp 2` |
+| 每个家族都出一条代表，不设长度和票数门槛 | `--principal-min-len 0 --principal-min-supp 0`（**注意**：这样会把「reads 投票选代表」也一起关掉，退回「每个家族直接挑最长序列」） |
+| 保留 500 bp 门槛，但不看票数 | `--principal-min-supp 0`（同理，不看票数就不扫原始 reads，代表改按最长序列选） |
+| 保留 reads 投票，只改长度门槛 | 例如 `--principal-min-len 300`（票数门槛仍是默认 10） |
+| 觉得家族分得太碎，想合并得宽松一点 | `--regroup-cov 0.6`（默认 `0.7`，范围 0~1；数值越低越容易合并进同一家族，家族总数越少） |
 
-断点续跑：各阶段 `.ok` checkpoint 文件，重跑同 `--output` 自动跳过已完成阶段。
+几点提醒：
 
-**中间产物的默认位置**：不传 `--scratch` 时，全部中间产物（归一化目录 / both.fa / mer_counts / inchworm / chrysalis / butterfly）写到本地临时目录 `${TMPDIR:-/tmp}/ohoutrans-<输出目录路径哈希>/`，`--output` 目录只保留最终产物（`<output>.ohoutrans.fasta` + gene_trans_map 照常落在其旁）。路径按输出目录哈希确定，同一 `--output` 重跑命中同一 scratch 目录，续跑语义不变。启动时做 statvfs 空间检查（粗估需求 = 压缩输入总大小 × 6，下限 4GB）；TMPDIR 不可写或空间不足时打印警告并回落旧行为（中间产物直接放 `--output`）。scratch 视为易失存储：删掉它等于从头重算；运行成功后该目录不自动清理，可手动删除。
+- **默认的票数门槛 10 本身就会扫原始 reads 投票**；此外，当你显式给 `--principal-min-supp` 传一个大于 0 的值时，程序也会自动开启 reads 投票（控制台会打印一条 NOTE 说明）。开启投票意味着要多扫一遍原始 reads 做 k-mer 匹配，会多花一点时间和磁盘 I/O。
+- `--regroup-cov`、`--principal-min-len` 等调档参数只在去冗余开启时有效；和 `--no-regroup` 一起给要么被忽略（打印警告），要么因语义矛盾直接报错（例如 `--no-regroup` 和 `--principal-min-supp 5` 一起给会报错）。最简单的原则：**要调去冗余参数，就不要加 `--no-regroup`**。
 
-`--recursive` 模式（分区重组装）也可用。
+---
 
-## 架构
+## k 值怎么选
 
-五个核心 crate + 编排 CLI，数据流：
+ohoutrans 默认使用 **多 k 迭代组装**：先用较小的 k 把低覆盖、容易断的区域拼成线性片段，再把这些片段里的 k-mer 作为可信信息带进下一轮较大的 k 里组装。相比只用一个 k，长读长、复杂转录组下能明显找回更多低表达转录本。
 
+**你不需要手动算公式**，程序会从每个输入文件的前 1000 条 reads 抽样估计读长，然后自动决定用哪组 k。启动时 stderr 会打印实际生效的 k 列表，例如：
+
+- 读长 76 bp：`multi-k: auto → [29, 37]`
+- 读长 150 bp：`multi-k: auto → [49, 63]`
+
+相关参数就 4 个，规则如下：
+
+| 参数 | 作用与规则 |
+|---|---|
+| （什么都不传）或 `--multi-k auto` | **默认行为**。按抽样读长自动算出一组奇数 k（一般 1~2 个，例如 `[29,37]`、`[49,63]`），自动模式下最高 k 封顶为 63 |
+| `--multi-k 29,49,63` | **手动指定多 k 列表**。用英文逗号分隔，必须**严格从小到大**排列，每个值必须在 **15~127** 之间。建议给 2~3 个值就好。不能与 `--KMER_SIZE`、`--no-multi-k`、`--recursive` 同时使用 |
+| `--no-multi-k` | **只用单个 k**。k 取 `--KMER_SIZE` 的值（没给 `--KMER_SIZE` 时就是默认 25） |
+| `--KMER_SIZE 31`（别名 `__KMER_SIZE`） | 取值范围 **1~127**，默认 25。注意：**只写 `--KMER_SIZE` 而不写 `--no-multi-k` 或 `--multi-k` 时，程序会自动切到单 k 模式并打印一条 WARNING 提示**。所以想明确跑单 k，推荐写 `--no-multi-k --KMER_SIZE 31`，日志最干净 |
+
+典型场景建议：
+
+- **大多数常规转录组（50~150 bp 读长）**：什么都不用加，直接用默认 `auto`。
+- **150 bp 真实数据，低表达转录本拼不全**：可以尝试显式 `--multi-k 29,49,63`（多带一个较小的 29 帮助补低覆盖尾巴）；显式列表不受 auto 的 63 上限限制，但过大的 k 不一定更好，建议用 BUSCO 或参考评估验证后再换。
+- **很短读长（例如 50 bp 以下）或特殊建库**：可以用 `--no-multi-k --KMER_SIZE <k>` 手动试单 k。
+
+---
+
+## 参数说明
+
+终端里随时可以运行 `ohoutrans --help`（或 `-h`）查看参数速查，运行 `ohoutrans --version`（或 `-V`）查看版本号。常用参数按下表分组：
+
+### 输入与输出
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--seqType` | **必填** | `fq`（FASTQ）或 `fa`（FASTA），gzip 自动识别 |
+| `--left` / `--right` | 二选一（PE 时必填） | 双端 R1 / R2 文件路径；多文件用逗号分隔，顺序一一对应 |
+| `--single` | 二选一（SE 时必填） | 单端 reads 文件路径，同样支持逗号分隔多个文件；不能与 `--left`/`--right` 混用 |
+| `--SS_lib_type` | 不填（非链特异性） | `FR`、`RF`（仅双端）或 `F`、`R`（仅单端） |
+| `--output` | **必填** | 输出路径前缀。最终产物写在它的同级目录、以它为文件名前缀；该目录本身也会被创建 |
+
+### 计算资源与运行控制
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--CPU` | `2` | 使用的线程数。注意不是越大越好，线程越多内存占用通常也越高（见[性能参考](#性能参考)） |
+| `--max_memory` | **必填** | 内存预算，格式为正整数加 `G`（如 `32G`）。在归一化和 k-mer 计数前会做下限检查，填太小会直接报错并提示建议值；后段预算偏紧只警告不中断 |
+| `--scratch <目录>` | 自动放在 `${TMPDIR:-/tmp}` 下 | 中间文件存放位置，显式指定时不做空间检查。强烈建议生产环境指向大盘，详见[中间文件与断点续跑](#中间文件与断点续跑) |
+| `--no_cleanup` | 默认关闭（会清理部分大临时文件） | 加上后保留全部中间大文件（`both.fa`、`left.fa`、`right.fa`、k-mer 计数缓存等；fq 输入时还会额外写出归一化后的 `.fq`） |
+| `--inchworm_cpu` | `min(6, CPU)` | 线性片段延伸（inchworm）阶段线程数，一般不用改 |
+| `--bfly_stack_mb` | `256` | 路径搜索工作线程的栈大小上限（MB），遇到特殊超大组件栈溢出时再考虑调大 |
+
+### 组装与过滤常用项
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--min_contig_length` | `200` | 最终输出转录本的最短长度（bp）。最低允许设为 `100`，低于 100 会报错 |
+| `--min_kmer_count`（别名 `--min_kmer_cov`） | `1` | k-mer 最低出现次数阈值。测序错误多时可设为 `2` 降噪；低深度数据不建议调高，否则容易断图 |
+| `--no_normalize_reads` | 默认关闭（即默认做归一化） | 跳过 reads 归一化。归一化能压缩过高深度 reads、显著减少后续内存和时间消耗，**一般建议保持默认开启** |
+| `--normalize_max_read_cov` | `200` | 归一化时保留的最大覆盖深度，超过的 reads 会被稀释丢弃 |
+| `--group_pairs_distance` | `500` | read pair 分组距离参考值（bp），一般不用改 |
+| `--max_reads_per_graph` | `200000` | 单个图组件最多分配的 reads 数上限，超大复杂组件异常膨胀时再调 |
+
+---
+
+## 中间文件与断点续跑
+
+### 中间文件默认放在哪？
+
+很多用户跑挂是因为 `/tmp` 不够大，所以这一点请务必看一眼：
+
+- **不传 `--scratch` 时**：所有中间文件（归一化产物、k-mer 计数、图构建和路径搜索目录、`.ok` 断点标记）都会写到 **`${TMPDIR:-/tmp}/ohoutrans-<输出路径哈希>/`**。哈希由 `--output` 的绝对路径算出，所以**同一个 `--output` 重跑，永远找到同一个目录**。
+- **启动时会做一次磁盘空间预检**：粗略估计需要「压缩输入文件总大小 × 6」，且至少 4 GB。如果默认临时目录不可写、或者所在磁盘可用空间不够，程序会打印一条 `WARNING`，然后**把中间文件改放到 `--output` 目录里继续跑**。
+- **什么时候必须显式指定 `--scratch`**：
+  - 集群的 `/tmp` 通常很小，或者是内存盘（tmpfs，写进去直接吃物理内存！）。
+  - 如果你的 `/tmp` 是 tmpfs，中间文件几十 GB 写进去会直接引发内存耗尽（OOM），**哪怕你 `--max_memory` 填得再小也没用**。
+  - 生产环境建议直接加：
+    ```bash
+    --scratch /data/bigdisk/ohoutrans_scratch
+    ```
+    这时中间文件会写到 `/data/bigdisk/ohoutrans_scratch/<output 最后一级名字>/` 下。显式指定 `--scratch` 时，程序相信你对磁盘有数，**不再做空间预检，失败也不会自动换目录**。
+
+### 中断了怎么接着跑？
+
+ohoutrans 在每个大阶段完成后会写一个 `.ok` 检查点文件（放在中间文件目录里）。
+
+- **怎么续跑**：用**原来的 `--output`**（如果你之前加了 `--scratch`，这次也必须加**同一个** `--scratch`）重新执行同一条命令。已经有 `.ok` 标记的阶段会直接跳过。
+- **改参数重跑要谨慎**：`.ok` 只是「这个阶段跑完了」的标记，**不会去核对这次参数和上次是否一致**。因此：
+  - 如果换了输入 reads 文件、改了 `--seqType`、改了 `--SS_lib_type`，或者改变了去冗余之前的流程设置并想让改动生效，**请换一个新的 `--output`**，或者先手动删掉旧的中间文件目录（或里面的 `.ok` 文件）再跑。
+  - 改 `--output` 路径（哪怕只是换了个目录名）会改变默认中间目录的哈希，相当于全新开跑。
+- **跑完后 scratch 目录不会自动删**：里面还留着图构建/路径搜索的中间结果和 `.ok` 文件（占空间可能不小）。确认结果满意后，可以手动把整个 `ohoutrans-<哈希>` 目录删掉。
+- **不要让两个任务同时用同一个 `--output` 跑**：它们会共用同一个中间目录和 `.ok` 文件，互相踩踏导致结果损坏。并行跑不同样本时给不同的 `--output` 即可。
+
+---
+
+## 常见问题与边界
+
+### `--max_memory` 到底是怎么工作的？
+
+很多用户以为 `--max_memory 32G` 会像作业系统的 cgroup 一样保证程序绝不超过 32 GB，**不是的**。它的真实作用有两层：
+
+1. **启动前的预算下限检查（硬检查）**：在 reads 归一化和 k-mer 计数阶段，程序用保守公式估算「输入文件至少需要 1.2 倍大小的内存才能放下输入和哈希表」。如果你的 `--max_memory` 比这个估算值小，程序直接报错退出，并在报错里告诉你建议改成多少 `G`（比如 `Please increase --max_memory (e.g. --max_memory 32G)`）。归一化阶段按「原始输入文件总字节数」估算（`.gz` 文件按压缩后大小算），计数阶段按「合并后未压缩 FASTA 的字节数」估算。
+2. **后段阶段的软提醒 + 哈希表预分配参考**：到了建图、定量、路径搜索阶段，预算偏小只会打印 `WARNING` 继续跑（因为这些阶段按组件逐个处理，峰值主要看最大那个组件有多大）。哈希表初始预留槽位数也会参考 `--max_memory`。
+3. **它不会阻止操作系统 OOM**：实际运行峰值内存还和 `--CPU` 线程数、转录组复杂度、组件大小有关。如果机器内存小，建议**同时控制 `--CPU` 并给真实物理内存留余量**；被 OOM killer 杀掉后把 `--max_memory` 和机器可用内存对齐检查一遍，再重跑续跑即可。
+
+### 被 OOM（内存不足）杀掉怎么办？
+
+按优先级排查：
+
+1. **先看 scratch 在哪**：`--scratch` 是不是落在了 `/tmp`？用 `df -T /tmp` 看一眼，如果类型是 `tmpfs`，中间文件写进去占的就是内存——立刻改用指向物理硬盘的 `--scratch` 重跑。
+2. **降低 `--CPU`**：k-mer 计数的并发累加缓冲随线程数增多，线程砍半（例如 32 → 16）通常能省下一笔可观的峰值内存。
+3. **别随便关掉归一化**：保留默认的 reads 归一化能大幅减少进入组装的冗余 reads；只有在你明确知道自己在做什么时才用 `--no_normalize_reads`。
+4. **合理设置 `--max_memory`**：填机器或作业系统分配给你的真实可用内存预算（比如分到 64 GB 就填 `--max_memory 60G`），不要虚填 500G。
+
+### 为什么同一个数据跑两次，结果文件不能逐字节 `diff` 对上？
+
+这是并行组装的正常现象：
+
+- 并行构建线性片段（contig）时，同分数种子的处理先后次序不固定，会让少量转录本在末端长短或包含关系上略有差异。
+- 输出的 FASTA 记录遍历顺序也不保证每次一样。
+
+所以比较两次结果或两个版本时，请按「序列集合 / 聚类相似性 / BUSCO / 定量指标」来比，不要用 `cmp` 或 `diff` 逐字节比。自己两次重复跑的结果整体高度一致，个别末端截断差异不影响下游统计口径。
+
+### 支持什么、不支持什么？
+
+**支持**：
+
+- 双端（PE）和单端（SE）短读长 RNA-seq 数据；
+- FASTQ / FASTA 输入，gzip 自动解压；
+- 链特异性（`FR`、`RF`、`F`、`R`）与非链特异性文库；
+- 多 k 迭代组装、家族拆分与去冗余交付、断点续跑；
+- 可选的分区重组装（`--recursive`）与两种备选路径搜索引擎（见[高级选项](#高级选项)）。
+
+**不支持（传对应参数会直接报错或提示不支持）**：
+
+- 长读长数据（PacBio / ONT）以及长短读混合组装（`--long_read` 等参数不存在）；
+- 参考基因组引导组装（genome-guided / `--genome_guided`）和 DNA 基因组组装；
+- 内部做 reads 比对或表达定量（没有 bowtie、salmon 步骤，`--no_bowtie`、`--no_salmon` 也不需要传）；
+- Jaccard 剪枝读聚类模式；
+- 把单端和双端 reads 混在一条命令里一起传（`--single` 和 `--left/--right` 互斥）。如果你的项目既有 SE 又有 PE，推荐先分别组装或用合规方式预处理合并，不要硬塞进同一个参数。
+
+---
+
+## 高级选项
+
+下面这些参数当前版本都支持，但**默认配置已经是综合表现最好的组合**，除非你知道自己在解决什么具体问题，否则保持默认即可。
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--path-engine classic\|rnaspades\|gtasm` | `classic` | 组件内路径搜索引擎。`classic` 是主力引擎。`rnaspades` 是规则化路径延伸引擎（偏高精度、召回偏保守，可以直接配合默认多 k 使用）。`gtasm` 是实验性引擎：必须同时给 `--gt-weights <权重文件路径>`（缺了会报错）；它只在 k=25 的单 k 图上验证过，所以不显式传 `--multi-k` 时程序会强制退回单 k 并警告，显式传了 `--multi-k` 也会警告「组合未验证」。`gtasm` 和 `rnaspades` 都不能和 `--recursive` 一起用 |
+| `--recursive` | 关闭 | 分区递归重组装：先对 reads 分区，每个分区独立跑一个迷你组装流程再汇总，高深度大数据集有时能拼得更全。注意：它目前**不支持多 k**——单独加 `--recursive` 会自动退回单 k（可用 `--KMER_SIZE` 指定 k，会打印警告）；如果同时显式写 `--multi-k ...` 会直接报错 |
+| `--gap-close-spades` | 关闭 | 建图后对图上的末端缺口尝试利用双端 reads 证据做缺口缝合。只对双端数据生效（单端给了会警告并忽略）；`--recursive` 下不生效 |
+| `--graph-clean-rnaspades` | 关闭 | 建图后额外做一轮相对覆盖度图清理（去除末端毛刺和低支持分支等），风格参考 rnaSPAdes；`--recursive` 下不生效 |
+| `--stitch` | 关闭 | 输出层缝合：在汇总出转录本后扫描原始 reads，尝试把被同一条 read 同时覆盖到的断点两侧片段接起来，缓解转录本断成两截的问题；默认关闭，开启后会多花一轮扫描原始 reads 的时间 |
+| `--weld-min-glue <整数>` | `auto`（不传即自动） | 控制拼接片段时要求的最少 read 支持数。默认按读长自动决定：读长 ≥ 150 bp 用 `1`，短于 150 bp 用 `2`；传具体整数可覆盖 |
+| `--weld-glue-factor` | `0.05` | 拼接证据的宽松程度系数，调低会让跨组件拼接更容易发生 |
+| `--cluster-max-size` | `25` | 聚类（BubbleUp）最大簇大小 |
+| `--no-rtt-multi-kmer` | 默认开启多值索引 | 关闭 reads 归属阶段的「共享 k-mer 多组件索引」（默认开启能救回跨组件交界处的 reads 桥接），一般不需要关 |
+
+此外，`--gtasm-bulge-dual`、`--gtasm-pair-support`、`--gtasm-frag-merge`、`--no-gtasm-visited-walk` 是只在 `--path-engine gtasm` 下起作用的实验开关；`--bfly-no-path-merging`、`--bfly-empty-retry` 是路径搜索去冗余和空组件重试的实验开关。它们默认全部关闭，正常跑流程不用理会。
+
+---
+
+## 性能参考
+
+实际耗时和峰值内存受数据复杂度、CPU 型号、线程数、磁盘类型（本地 SSD/NVMe 与 NFS 差异很大）影响很大。下面给几组实测数据帮你估算量级，原始记录见 [`docs/benchmarks.md`](docs/benchmarks.md) 和 [`docs/opt-log.md`](docs/opt-log.md)。
+
+- **大数据集端到端表现（150 bp 真实数据 QM4，约 2135 万对 PE，32 线程级别测试）**：
+  - 在多 k 默认开启后的 v0.6.0 压测中，全程墙钟时间约 **25~28 分钟**，峰值常驻内存（RSS）约 **21.1 GB**（该配置刚引入多 k 时约为 34~35 分钟 / 峰值 83 GB）。
+  - 当前默认链还包含最后的去冗余与 reads 投票步骤，会在组装完成后额外增加一段家族比对和扫 reads 的时间（数据越大越明显，规划作业时长时请预留余量）。
+- **多 k 对低表达转录本的找回效果（同一 QM4 数据）**：以「参考转录本 ≥95% 长度被覆盖且序列一致性 ≥95%」为全长召回口径，单 k=25 约为 **31.5%**，默认多 k 链提升到约 **44%~45%**。
+- **默认 `principal.fa` 去冗余效果（QM4，BUSCO eudicots_odb10 蛋白模式，`n=2326`，经 TransDecoder 翻译评估）**：
+
+  | 结果文件 | 序列数 | 完整度 C | 单拷贝 S | 重复度 D |
+  |---|---|---|---|---|
+  | 全集 `ohoutrans.fasta` | 146,234 | 88.0% | 47.0% | 41.0% |
+  | 默认交付集 `principal.fa`（len≥500 且 supp≥10） | 44,522 | 81.3% | 72.4% | 8.8% |
+
+  可以看到：去冗余把 BUSCO 重复率从 41% 压到了 8.8%，单拷贝比例大幅上升，完整度从 88.0% 降到 81.3%——丢掉的那部分完整基因主要是「完整 ORF 恰好只存在于某个非代表 isoform 里」的情况。**这就是为什么做表达定量要用全集，做基因集质量评估和统计用 `principal.fa`。**
+- **线程数与内存的关系（历史单 k 模式下 1000 万对 PE 实测，v0.4.0 数据供参考）**：
+
+  | `--CPU` | 端到端耗时 | 峰值内存 RSS |
+  |---|---|---|
+  | 8 | 11 分 20 秒 | 22.7 GB |
+  | 16 | 9 分 12 秒 | 28.5 GB |
+  | 32 | 8 分 00 秒 | 33.7 GB |
+  | 64 | 7 分 37 秒 | 37.2 GB |
+
+  规律很直观：线程从 32 加到 64，只快了 23 秒（约 5%），内存却多占了 3.5 GB，CPU 计算总量还多花约 27%。**一般 8~32 线程的性价比最高**；内存吃紧时优先降线程，不要盲目堆核。
+
+---
+
+## 版本迭代记录
+
+这里按时间倒序保留各主要版本的核心变化，方便老用户核对升级差异。**日常只看「当前主线」和最新正式 tag 即可**；历史版本条目里的产物名、参数范围是当时的状态，不一定适用于今天。
+
+### 当前主线（main 分支，v0.7.0 之后，尚未打新 tag，2026-12-26）
+
+- **项目正式更名为 `ohoutrans`**：仓库迁至 `shengxinzhuan/ohoutrans`，Rust crate 名、二进制名全部改为 `ohoutrans` / `ohoutrans-*`。
+  - 主命令从旧的 `trinity` / `trinity-cli` 变为 **`ohoutrans`**。
+  - 最终产物后缀从旧的 `*.Trinity.fasta` / `*.Trinity.principal.fa` / `*.Trinity.family_map` 改为 **`*.ohoutrans.fasta` / `*.ohoutrans.principal.fa` / `*.ohoutrans.family_map`**（gene_trans_map 相应变为 `*.ohoutrans.fasta.gene_trans_map`）。**旧脚本里写死后缀路径的地方需要同步改。**
+- **修复大规模 reads 归一化时的 VMA 耗尽崩溃（重要稳定性修复）**：旧版把 FASTQ 转 FASTA 时对每条 read 单独分配一个小缓冲区，两千万级 reads 在 mimalloc 分配器下会产生数万个 64 KB 映射区（VMA），撞上 Linux 默认的 `vm.max_map_count`（65530）上限，导致明明还有 200 GB+ 空闲内存却报 `mmap ... ENOMEM`、无法分配数 GB 内存而退出。
+  - 现在改为「先算总长度一次性分配一整块内存，再分块并行直接写入」，全程几乎零逐条小分配；同时把归一化统计、配对合并、抽读等路径里隐藏的逐任务/逐条小分配（包括 Rayon 非索引 `collect` 产生的链表节点分配）一并清掉。实测 200 万对（400 万条）reads 归一化峰值 VMA 只有 **816 个**（上限 65530），峰值内存约 1.79 GB，彻底摆脱对 root 调 `sysctl` 的依赖。
+  - 新增了基于计数分配器的内存分配回归测试，防止这类问题悄悄回来。
+- **全管线内存布局优化**：reads / contig 序列读取（FASTA arena）、非冗余 k-mer 模板表、图构建的交叉与事件缓冲、regroup 的转录本 k-mer 索引、去冗余统计行与名字集合等，全部改为连续内存块存储，消除百万级 `Vec<Vec<u8>>` / `String` 小对象开销，进一步压低峰值内存。
+- **文档更新**：明确默认交付就是去冗余后的 `principal.fa` 与全量 `ohoutrans.fasta` 并存（以及当前这份重写的中英 README）。
+- **命令行易用性补齐**：主程序新增 `--help` / `-h`（打印完整参数与产物说明）和 `--version` / `-V`；发布包内全部 5 个二进制（`ohoutrans` 与 `ohoutrans-kmer` / `ohoutrans-inchworm` / `ohoutrans-chrysalis` / `ohoutrans-butterfly`）统一支持 `--help` / `-h` 输出到 stdout 并以退出码 0 结束、`--version` 打印各自的「二进制名 + 版本号」（除 `ohoutrans-butterfly` 因 `-V` 保留作 verbosity 外，其余 4 个也支持 `-V` 查版本）。修正了阶段工具帮助文本里残留的 `inchworm` / `butterfly` 旧程序名；阶段工具在子命令后加 `--help`（如 `ohoutrans-kmer count --help`）也能正常显示帮助。同时修复了 `ohoutrans-chrysalis chrysalis-all` 因提前校验参数残留导致 `-multi_kmer` / `-glue_factor` / `-min_glue` / `-max_cluster_size` 被误报为未知参数的问题，并在其帮助文本中补全这 4 个参数说明。
+- 主程序不带参数运行，或遇到未知参数、参数值格式错误时，在 stderr 追加 `Run 'ohoutrans --help' for usage.` 提示。`--max_memory` 非法报错改为直接说明「正整数 + G」格式、回显错误输入和示例 `32G`，并顺带拒绝 `0G` 和字节数溢出输入（去掉了旧报错里残留的 jellyfish 字样）；k-mer 计数阶段日志标签从 `Jellyfish count` 改为 `k-mer count`（内部 `.ok` 断点文件名保持不变，不影响已有任务续跑）。
+
+### v0.7.0（2026-10-29）
+
+- **去冗余交付链（regroup）转正为默认开启**：一次运行默认同时给出全量转录本和「每家族一条代表」的交付集。
+  - 家族拆分用纯序列证据区分可变剪接 isoform 与旁系同源基因，避免把不同旁系硬并成一个家族。
+  - 选代表时引入原始 reads k-mer 投票，抑制「序列看着长但其实没有 reads 支持」的脏延伸。
+  - `principal.fa` 默认过滤门槛：代表长度 ≥500 bp 且 read 票数 ≥10；提供 `--no-regroup`、`--principal-min-len`、`--principal-min-supp`、`--regroup-cov` 用于回退和调档。
+- 在 QM4 数据 BUSCO 对照中，家族拆分与代表选择大幅降低了重复序列比例，长度/票数过滤后序列数与参考注释的基因/转录本量级更接近。
+- *注：v0.7.0 tag 当时的输出文件名后缀仍是 `.Trinity.*`（例如 `<out>.Trinity.fasta`），改用 `.ohoutrans.*` 是更名之后 main 分支的变化。*
+
+### v0.6.0（2026-09-06）
+
+- **默认组装链完善**：多 k `auto` 自动选 k 配合可信片段注入成为默认形态；reads 归属阶段的多值 k-mer 索引（救回跨组件交界处断开的 reads 桥）默认开启；拼接最小 read 支持数（`weld-min-glue`）按读长自适应（≥150 bp 取 1，短读取 2）。
+- **k-mer 编码扩容与 auto 顶 k 调整**：内部 k-mer 键位宽扩到 256 bit，支持显式指定 k 最大到 **127**；但 `auto` 模式的最高 k 实测在 63 以上会损失低表达区召回，因此给 auto 的顶 k 加了 63 的钳制（显式 `--multi-k` 列表不受 63 限制）。
+- **两轮内存与速度优化**：通过归一化计数分片共享表、窄键（u64/u128）计数直通、消除中间整表复制、图构建平铺内存、及时释放中间表等手段，QM4 端到端时间从约 34:57 缩短到约 25~28 分钟，峰值 RSS 从 **83 GB 降到约 21.1 GB**；同时修复了 mimalloc 滞留页在大表翻倍时的 OOM 隐患（程序内默认 `PURGE_DELAY=0`）。
+- **工程存储优化**：组件中间结果改为按分区打包存储（`graphs.pack`/`butterfly.pack` 等），不再为每个组件写几个碎文件（数万组件就是近十万个文件），大幅降低网络文件系统（NFS）上的元数据压力。
+
+### v0.5.0（2026-09-01）
+
+- **多 k 迭代组装默认开启**（当时为 `--multi-k auto`）：小 k 轮次先建线性片段，把其 k-mer 以「存在即可、不改动深度计数」的方式注入下一轮计数表，最后一轮跑完整流程。k-mer 键扩至 u128（当时支持 k ≤ 63）。
+- **计算热点并行化与免拷贝**：图构建（GraphFromFasta）哈希化与并行、reads 归属（ReadsToTranscripts）查询结构提速、文件转库与归一化计数并行免拷贝等，使 QM4（150 bp、2135 万对）全程从约 137 分钟降到约 31 分钟；全长召回率 R_full 从单 k=25 的 31.5% 提升到双 k 的 43.9%（三 k 约 45.3%）。
+
+### v0.4.0（2026-08-27）
+
+- **I/O 与系统开销专项优化**：组件小文件打包（消灭十几万小文件，butterfly 阶段耗时显著下降）；`--scratch` 参数引入并默认把中间文件放到本地临时目录（带磁盘空间检查和自动回落到 `--output` 的机制）；归一化便捷文件名改用硬链接消除双写；FASTQ 归一化直接输出 FASTA，跳过 `norm.fq` 全量落盘再转格式的往返；全局启用 mimalloc 分配器。
+- 在当时默认的单 k 流程下，拟南芥真实数据（10M PE、8 线程）端到端从 v0.0.1 的约 54 分钟缩短到约 11.3 分钟；实测 16~32 线程是耗时与内存的性价比较好区间。
+
+### v0.3.0（2026-08-26）
+
+- **首轮端到端大幅提速**：通过去掉 k-mer 计数到组装之间的文本 dump 落盘（改二进制内存直传）、reads 归属查询结构优化（约 16×）、归一化提速（约 3.6×）、组件分区写出优化，拟南芥真实数据 8 线程端到端从约 54 分钟降到约 17 分钟（-69%），组装指标与基线一致。
+- 加入 `--recursive` 分区递归组装模式与配套的基准评估/参数扫描工具链。
+
+### v0.2.0（2026-08-22）
+
+- 引入基于 POG（partial order graph）的流分解与 read 支持度加权路径过滤实验路径引擎，在当时的 dev1 测试集上 F1 首次小幅超过 classic（15.1% vs 14.9%）；同期也测试了纯流分解引擎。
+- 初版 `--recursive` 分区重组装与参数扫描基准工具落地。
+- *说明：`pogflow` / `flow` 这两个早期实验路径引擎后来已从主线退役，**当前版本 `--path-engine` 只接受 `classic`、`rnaspades`、`gtasm`**，请不要照老文档传 `pogflow`。*
+
+### v0.0.1（2026-08-20，首个发布 tag）
+
+- 首个完整跑通全流程的版本：包含自研的线性片段延伸（Inchworm 阶段）、图构建与聚类（Chrysalis 阶段）、路径搜索（Butterfly 阶段）以及 reads 归一化和 k-mer 计数，全部收进单一 Rust 二进制，摆脱 Perl / Java / 外部 k-mer 计数器的运行时依赖。
+- 当时为单 k 模式（默认 k=25，k 上限 32），k-mer 键使用 u64。后续版本在此之上逐步发展出多 k、内存压缩、家族去冗余和如今的 ohoutrans 独立形态。
+
+---
+
+## 开发者信息
+
+这部分只给想修改 ohoutrans 源码或跑交叉验证的贡献者看，普通用户可以直接跳过。
+
+### 运行测试
+
+```bash
+cargo test --workspace
 ```
-                 ohoutrans（编排：参数面 / checkpoint / 逐阶段调用 / 汇总）
-                                    |
-   归一化（diginorm, K25 maxC200） → both.fa
-                                    |
-   ohoutrans-kmer        k-mer 计数 / 过滤 / 归一化 / 覆盖统计（多文件合并）
-                                    |
-   ohoutrans-inchworm    线性 contig 构建（k-mer 种子延伸, PARALLEL 模式）
-                                    |
-   ohoutrans-chrysalis   图构建 → 序列聚类 → reads 归属 → 图定量 → 组件分区
-                                    |
-   ohoutrans-butterfly   组件级路径搜索 + EM 支持度估计 + 转录本输出
-                                    |
-   harvest             <out>.ohoutrans.fasta + gene_trans_map
-                                    |
-   regroup（默认开）    去冗余交付链 → principal.fa + family_map
-                       （--no-regroup 关闭, 见「默认产物说明」）
-                                    |
-   ohoutrans-common      2-bit k-mer 编码 / FASTA·FASTQ 读 / sdbm seq_hash /
-                       drand48 / 读名规范化 等底层原语
-```
 
-## 多 k 迭代组装（v0.5.0 起默认开启）
+测试套件包含各 crate 单元测试、组件级等价测试，以及专门监控堆分配次数的内存分配回归测试（`crates/ohoutrans-kmer/tests/alloc_regression.rs` 和 `crates/ohoutrans-chrysalis/tests/alloc_regression.rs`，用于锁死「不能按 read 条数产生小堆分配」这类回归）。修改后请同时跑 debug 和 `--release` 确认通过。
 
-ohoutrans 默认开启多 k 迭代组装：单一大 k 在低覆盖区域容易因 k-mer 深度不足被剪枝丢弃、在高覆盖区又容易过度分支。`--multi-k auto` 按读长自动选 k 序列（公式 `lower=int(RL/3)`, `upper=int(RL/2)-1`，向下取奇，支持域钳制到 k≤63），先跑小 k 轮次（只构图不出转录本），将其 inchworm contig 的全部 k-mer 以 presence-only 方式注入（count=1，不污染深度剪枝语义）下一轮计数表，逐轮把低 k 捕获的弱区带进高 k 的精确图。`--no-multi-k` 关闭多 k；显式 `--multi-k 29,49,63` 可指定任意序列（2-3 个为宜）。
+### 代码结构一览
 
-配套扩容：k-mer 键从 u64 扩到 u128（`KmerId`），支持 k≤63（原上限 32）；counts_bin 缓存格式升版 TRM2（旧 TRMC 格式直接报错重算，勿混用 workdir）。
+| Crate / 目录 | 负责什么 |
+|---|---|
+| `crates/ohoutrans` | 主二进制入口、命令行参数解析、全流程编排、断点检查点、多 k 轮次调度、去冗余（regroup）输出 |
+| `crates/ohoutrans-kmer` | k-mer 计数（分层窄键 / 分片表）、reads 归一化（diginorm）、k-mer 覆盖统计、FASTQ→FASTA 转换 |
+| `crates/ohoutrans-inchworm` | 从 k-mer 种子做线性片段（contig）延伸 |
+| `crates/ohoutrans-chrysalis` | k-mer 图构建、序列聚类、reads 归属组件、组件图定量与分区写出 |
+| `crates/ohoutrans-butterfly` | 组件级 de Bruijn 图路径搜索与转录本输出（classic / rnaspades / gtasm 引擎） |
+| `crates/ohoutrans-common` | 公共基础模块：2-bit k-mer 编码、FASTA/FASTQ 读写（含 gzip）、哈希、计时、命令行解析器等 |
+| `xtask` | 开发用辅助任务（基准测试、与外部参考实现的交叉验证脚本封装等） |
 
-实测增益（R_full = 参考转录本 ≥95% 覆盖+≥95% 一致的召回率，详见 `docs/opt-log.md`）：
+### 交叉验证与开发文档
 
-| 数据 | 单 k=25 | 双 k | 三 k |
-|---|---|---|---|
-| 拟南芥模拟（76bp，多组数据集交叉） | 基线 | +1.3~2.0pp，P −0.1~−2.2pp | — |
-| 真实 RNA-seq（150bp，2135 万对 PE，436Mb 基因组物种） | 31.5% | **43.9%**（[49,63]，+12.4pp） | **45.3%**（[29,49,63]，再 +1.4pp） |
+`xtask` 里带有与外部参考工具链做交叉对比的开发命令（`cargo xtask xcheck-upstream`、`eval-upstream` 等）。这类命令**只用于开发验证**，需要你另外准备外部参考源码树（通过环境变量 `TRINITY_SRC` 指定）和参考运行环境（jellyfish、java 等），与 ohoutrans 本身的日常编译和运行完全无关。环境准备细节见 [`docs/setup.md`](docs/setup.md)。
 
-读长越长、转录组越复杂，multi-k 增益越大；150bp 真实数据上召回率相对提升 44%。
+深入设计、基准原始数据和各阶段差异记录：
 
-## 兼容性与实现边界
-
-**明确不支持**：salmon 表达定量、bowtie（`--no_bowtie` 语义恒成立）、jaccard 剪枝读聚类、长读（`--long_read`）、DNA 模式（`--genome_guided` 之外的 DNA 组装）。以上入口直接报错或忽略并警告。
-
-**参数别名**：`__KMER_SIZE` → `--KMER_SIZE`、`--min_kmer_cov` → `--min_kmer_count`（两个名字都收，兼容常见命令行写法）。
-
-**扩展**：`--bfly_stack_mb` 显式控制路径搜索工作线程栈上限。`--path-engine gtasm` + `--gt-weights` 启用 GT 打分解图引擎（python GTasm 原型产品化；chrysalis 之后多一个原始 reads 边支持 pass，产物 `gtasm_edge_support.bin` 随 scratch 落盘并受 `.gtasm_support.ok` checkpoint 保护；gtasm 与 `--recursive` 互斥）。`--multi-k auto|k1,k2,...` 启用多 k 迭代 + trusted contig 注入（中间轮 `iter_k<k>/` 只构图、最终轮完整管线，三数据集交叉验证为净增益）——**自 2026-08-30 起为默认行为（缺省 = `auto`）**；`--no-multi-k` 回退 classic 单 k；单独 `--KMER_SIZE` = 隐式单 k + 提示警告；显式 `--multi-k` 与 `--KMER_SIZE`/`--no-multi-k`/`--recursive` 互斥。**gtasm 特例**：`--path-engine gtasm` 未显式给 `--multi-k` 时强制单 k 并警告（gtasm 只在 k=25 图上验证过），显式给则放行并警告组合未验证；`--path-engine rnaspades` 为规则化 MultiExtender 引擎（高精度低召回，默认多 k 下可正常组合）。管线启动时打印生效 k 序列（`multi-k: auto → [29, 37]` / `single-k: 25`）便于确认模式。
-
-**输出层去冗余交付链（regroup，2026-10-29 起默认开）**：ohoutrans.fasta 落盘后做基因内严格家族拆分（纯序列证据区分旁系同源/isoform：锚门控 + 多对角带状比对，iso 边贪心合并 + para 边 cannot-link，split-only 不跨基因并），reads 支持度选代表（原始 reads k-mer 投票压"长但无人读"的脏延伸），principal 截断（默认代表长 ≥500 且票数 ≥10）——`<out>.ohoutrans.principal.fa`（每家族一条代表）+ `<out>.ohoutrans.family_map`（全量转录本→家族映射）随主产物落盘，主 fasta 与 gene_trans_map 不动。QM4 BUSCO 对照：全集 D 41.0→9.5、转正档 44,522 条 C 81.3 近乎无损（详见 docs/opt-log.md 末节）。`--no-regroup` 整体回退（零副作用）；`--principal-min-len 0 --principal-min-supp 0` 只关截断门（分组+代表照旧）；`--regroup-cov` 调拆分阈值。
-
-**中间产物布局（性能优化，既定差异）**：`chrysalis/Component_bins/Cbin*/` 下不再逐组件写 `cN.graph.out` / `cN.graph.reads` / `cN.graph.allProbPaths.fasta` 小文件（2.8 万组件 ≈ 8.5 万个文件，NFS 上元数据往返极贵），改为每个 Cbin 两个打包文件 `graphs.pack`/`graphs.idx`（QuantifyGraph 产物）与 `butterfly.pack`/`butterfly.idx`（Butterfly 产物）；`.idx` 为定长 32B 记录（component id / kind / offset / len，小端）。归一化的 `left.norm.*` 便捷名是长名文件的硬链接，不再物理双写。
-
-**归一化产物格式（fq 输入时）**：fq 输入直接产出归一化 **fa**（`left.norm.fa` / `{名}.normalized_K…​.fa`），跳过 `norm.fq` 的全量物化与下游 fq→fa 往返——归一化内部本就要做 fq→fa，选中记录直接从内存 fa 抽取，与"写 fq 再转 fa"逐字节等价（有测试锁定）。**默认不再保留 norm.fq**，需要时用 `--no_cleanup`（此时 fq 与 fa 都写）。
-
-**并行非确定性与等价判定**：
-
-- 并行种子平局序非确定：同实现两次跑的转录本多重集也可能漂移（实测同实现自对拍覆盖率带 78~94%）；与参考实现的交叉验证双向覆盖率实测 57~71%（见 `docs/xcheck-upstream-report.md` 说明）。差异主体是端部截断的同序列（100% 一致的包含关系），属于并行调度的合法差异。
-- 逐字节比对不适用于全管线输出；等价性按"序列多重集（含 revcomp 归一）+ ≥99% 聚类"判定（`cargo xtask eval-upstream`）。
-- 输出遍历序（哈希序）不保证与任何参考实现一致，等价性均按多重集判定。
-
-## 性能摘要
-
-详见 `docs/benchmarks.md`（分阶段对拍）与 `docs/opt-log.md`（端到端优化记录）。
-
-**与早期 C++/Perl/Java 工具链的对照基准（历史数据）：**
-
-- k-mer 计数+dump：比 jellyfish count+dump 快 ~3.2×、峰值内存 ~1/7，输出多重集逐字节等价（sample_data PE 100k reads，4 线程）。
-- inchworm：约 2× 快，峰值内存低 ~14%（单线程）。
-- chrysalis 全链：峰值内存 ~1/3.2（147 MB vs 466 MB）。
-- butterfly：小组件快近一个量级、峰值内存低 ~27×（无 JVM 启动与基线开销）。
-- 端到端 sample_data 全量（30575 PE reads，8 线程）：ohoutrans ~9 s vs 参考工具链（含 Perl/JVM）~26 s。
-
-**相较项目早期版本的端到端速度优化：**
-
-- 拟南芥真实数据（PE，`--CPU 8`）端到端 wall time **54 min → 17 min（-69%）**，组装指标与基线一致。
-- 四项优化：k-mer dump 落盘消除（二进制直桥，省 ~8 min）、ReadsToTranscripts 查询结构 16.3×、归一化 3.6×、组件分区写出 5.5×；全部带 oracle/字节级等价验证。
-
-**默认开启的 QM4(150bp) 验证项（2026-09-04 转正）**：
-
-- `--rtt-multi-kmer`（**默认开**，`--no-rtt-multi-kmer` 回退）：ReadsToTranscripts 25-mer 索引多值化——共享 kmer 记全部组件，救跨 weld 口 read 被其他组件抢占（单值后写者赢）导致的组件断口无桥。QM4（150bp 真实）：R +0.3、缺失转录本召回 +99、230 个原零 read 组件进图；dev1/dev3（76bp 模拟）：R/P 零回退。
-- `--weld-min-glue`（**默认 auto**）：读长 ≥150 → 1（mg1，QM4 组合验证 R+0.6/F1+0.2），短读 → 2（默认阈值，dev1 76bp 上单 read 证据 P−1.7 系噪声）；显式值覆盖。分界常数 `multik::WELD_MG1_READ_LEN_MIN`。
-- quantify 阶段随 rtt-multi-kmer 放大的耗时已由物化键排序优化压回（间接寻址 memcmp → ACGT 2bit u64 主群 + 含 N 次群，微基准 3.5×，产物逐字节一致）。
-- diginorm 计数表 k≤32 键层再降一档（u128→u64，键带宽/哈希域减半）：QM4 全量微基准 602→562s（热段 −15%），产物逐字节一致。
-- inchworm 轮 kmer_count 分层窄键计数（k≤32 u64 / k≤64 u128 + 终点 widen 回 KmerId，消费方接口不变）：微基准 k=49 1.38×，QM4 端到端 34:07→**29:48**（kmer_count 两轮 -241s，峰值 RSS 118→88GB），计数表亿键逐键对拍等价。
-- diginorm 计数改分片共享表（Mutex 片表 + 终点精确容量折叠）：diginorm 同负载 677→516s（-24%），产物逐字节一致。当时"锁护航"裁定轮计数维持局部表+reduce——后被内存战役证实系分片缓冲病污染的误判，轮计数已统一切分片（见下方内存战役节）。
-- mimalloc 全局分配器补 `PURGE_DELAY=0`（程序内默认）：分片归一化前置 + 轮计数大表翻倍在默认滞留下全量 QM4 必现 OOM（45s 内 35→455GB），置 0 后全程通过（峰值 85GB）；mimalloc 相对 glibc 切片口径快 22%。
-
-**内存战役（2026-09-05/06 两期，QM4 峰值 83→21.1GB，目标 32→达成后压至 ~20G 档）**：
-
-- 第一期六刀（83→28.7GB）：分片冲刷字节定界+`with_min_len`（缓冲病根修）；轮计数统一切分片（旧"锁护航回退"裁定系缓冲病污染，作废——count_bench k49 249→**87s**）；gff 改 omp atomic 共享计数 + crossover 即释 + Cow 借用 + 共享 rc_seqs（102.8→24.1GB，weld 图逐字节一致）；种子排序 `sort_unstable`；种子收集精确容量；DashMap 重建提前到空窗+种子只取键。
-- 第二期六刀（28.7→21.1GB）：diginorm 侧计数串行 + 表/行集分阶段释放 + emit 流式化（span 元数据 + 原位切片流写）；**轮链窄键化**——33≤k≤64 全程 u128（`count_fasta_data_layered128` 直通 + `save_counts_bin128` 流式落盘 + prune 泛型化 + `SyncKmerCounter128`，KmerId 宽表不再物化）；diginorm read+prep 按侧串行（raw/fa 不四份并存）；gff phase1 平铺竞技场 + 窗口直指竞技场（候选 11.7→4.5GB，免二次平铺）；diginorm 折叠带 min_kmer_cov 过滤（单例错误 k-mer 过半不进表）。
-- 等价性：每刀带等价锁（窄目录查询/置零逐项一致、窄链 prune 多重集一致、flat/Vec 模板表逐条一致、折叠过滤=retain_min、sharded=locals 全键对拍），产物 n/N50 全程带内（117.7-118.2K，平局非确定带宽）。
-- 附带收益：diginorm 432→~290s、gff 175→~170s；`save_counts_bin` 流式。端到端 34:57→25-28min（重负载窗）。685 项测试全绿。
-- `--bfly-no-path-merging` / `--bfly-empty-retry` / `--weld-reads <fa>` / `--weld-glue-factor` / `--cluster-max-size`：机制探索旗标（详见 `docs/opt-log.md`），未达转正线，保留供复现实验。
-
-## 验证
-
-- `cargo test --workspace`：685 项单测/组件对拍全绿。
-- 三层交叉验证（`cargo xtask`）：
-  - `xcheck-kmer / xcheck-inchworm / xcheck-chrysalis / xcheck-butterfly`——第 1、2 层（单元/管线级，对照参考实现或黄金数据）；
-  - `xcheck-upstream [--full]`——第 3 层端到端交叉验证：截断（默认 50000 PE reads）/全量双侧全管线对照 + eval 统计 + both.fa 互喂抽查 + SS(RF) 合成小集；判定阈值与校准依据见 `docs/xcheck-upstream-report.md`。
-  - `eval-upstream <ours> <orig>`——单独出 eval 报告（精确匹配 / 99% 聚类 / 双向覆盖率 / gene 数）。
-
-参考工具链环境（交叉验证用）：`TRINITY_SRC`（上游源码树）、jellyfish/java 在 conda env `trinity`，详见 `docs/setup.md`。
-
-## 开发文档
-
-- `docs/implementation-map.md`——模块实现与参考行为的对照记录（含差异清单）
-- `docs/benchmarks.md`——基准记录
-- `docs/backlog.md`——积压与裁定记录
-- `docs/setup.md`——环境与参考工具链准备
-- `docs/superpowers/plans/` / `docs/superpowers/specs/`——历史开发阶段计划与设计文档
+- [`docs/benchmarks.md`](docs/benchmarks.md)：各阶段与线程扩展性基准原始记录
+- [`docs/opt-log.md`](docs/opt-log.md)：多 k、内存与速度优化、去冗余调参的完整实验日志
+- [`docs/implementation-map.md`](docs/implementation-map.md)：各模块实现细节与行为差异对照清单

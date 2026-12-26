@@ -23,7 +23,7 @@ use std::io::Write;
 use ohoutrans_butterfly::{run_component, ComponentParams};
 use ohoutrans_common::cli::{Cli, CliError};
 
-const USAGE: &str = "用法: butterfly -N <int> -L <int> -F <int> -C <prefix> [选项]
+const USAGE: &str = "用法: ohoutrans-butterfly -N <int> -L <int> -F <int> -C <prefix> [选项]
 必选:
   -N  <int>     total number of reads or fragment pairs（仅校验非零）
   -L  <int>     min length for an assembled sequence to be reported
@@ -33,12 +33,14 @@ const USAGE: &str = "用法: butterfly -N <int> -L <int> -F <int> -C <prefix> [�
 可选:
   -R  <int>     minimum read support threshold（默认 2）
   -O  <int>     path reinforcement percent of -F（默认 25）
-  -V  <int>     verbosity（默认 10；本实现接受但不输出逐级日志）
+  -V  <int>     verbosity（默认 10；注意此处 -V 是日志级别，不是版本号）
   --path_reinforcement_distance=<int>  直接指定 reinforcement 距离（覆盖 -O 推算）
-  --NO_EM_REDUCE      跳过 EM 削减（Trinity 主线形态；默认 false = 跑 EM，镜像 Java）
+  --NO_EM_REDUCE      跳过 EM 削减（主线默认形态关闭；默认 false = 跑 EM）
   --no_path_merging   禁用 cd-hit 式路径合并
   --stderr            输出改打 stderr
-  --log_stderr        写 <prefix>.err（占位）";
+  --log_stderr        写 <prefix>.err（占位）
+  -h, --help          打印本帮助并退出
+  --version           打印版本号并退出（因 -V 已用作 verbosity）";
 
 // 全局 mimalloc（与 ohoutrans 一致; 实测大幅降低 minor page fault 与 sys time）。
 #[global_allocator]
@@ -50,6 +52,16 @@ fn main() {
 }
 
 fn run(args: &[String]) -> i32 {
+    // 元信息旗标优先处理：stdout 输出、退出码 0。
+    // 注意 -V 在本工具中是 verbosity 整数参数（对齐 Java Butterfly），不可占用。
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{USAGE}");
+        return 0;
+    }
+    if args.iter().any(|a| a == "--version") {
+        println!("ohoutrans-butterfly {}", env!("CARGO_PKG_VERSION"));
+        return 0;
+    }
     let mut cli = Cli::new(args);
     match run_inner(&mut cli) {
         Ok(()) => 0,

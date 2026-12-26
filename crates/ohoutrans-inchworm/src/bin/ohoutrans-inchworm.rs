@@ -1,8 +1,8 @@
 //! inchworm CLI — IRKE_run.cpp run_IRKE 的单线程移植（P2-T5）。
 //!
 //! ```text
-//! inchworm --kmers <kmer_dump.fa> --run_inchworm [-K 25] [--DS] [--monitor 1] ...
-//! inchworm --reads <reads.fa>    --run_inchworm [...]
+//! ohoutrans-inchworm --kmers <kmer_dump.fa> --run_inchworm [-K 25] [--DS] [--monitor 1] ...
+//! ohoutrans-inchworm --reads <reads.fa>    --run_inchworm [...]
 //! ```
 //!
 //! 与原版的行为对应（IRKE_run.cpp 行号）:
@@ -39,12 +39,12 @@ use ohoutrans_inchworm::kmer_counter::KmerCounter;
 
 const USAGE: &str = "\
 Usage:
-  inchworm --reads <filename.fasta> --run_inchworm [opts]
-  inchworm --kmers <filename.fasta> --run_inchworm [opts]
+  ohoutrans-inchworm --reads <filename.fasta> --run_inchworm [opts]
+  ohoutrans-inchworm --kmers <filename.fasta> --run_inchworm [opts]
 
 Required
   --reads  <str>   :fasta file containing reads
-  --kmers  <str>   :fasta file containing kmers (jellyfish dump)
+  --kmers  <str>   :fasta file containing kmers (k-mer dump FASTA)
   --run_inchworm   :run inchworm assembly
 
 Common options
@@ -63,7 +63,9 @@ Common options
   --no_prune_error_kmers
   --keep_tmp_files  (accepted; implementation writes no tmp files)
   --PARALLEL_IWORM  (parallel contig building via rayon chunked seeds)
-  --SINGLE_PHASE    (with --PARALLEL_IWORM: skip the two-phase seed re-selection)";
+  --SINGLE_PHASE    (with --PARALLEL_IWORM: skip the two-phase seed re-selection)
+  -h, --help        :print this help and exit
+  -V, --version     :print version and exit";
 
 // 全局 mimalloc（与 ohoutrans 一致; 实测大幅降低 minor page fault 与 sys time）。
 #[global_allocator]
@@ -113,13 +115,17 @@ fn run(args: &[String]) -> i32 {
 fn run_inner(args: &[String]) -> Result<i32, CliError> {
     let prog_start = Instant::now();
 
-    let mut cli = Cli::new(args);
-
-    // ---- 必填校验（IRKE_run.cpp:172-189） ----
-    if cli.bool_flag("--help") || cli.bool_flag("-h") {
-        eprintln!("{USAGE}");
-        return Ok(2);
+    // 元信息旗标优先处理：stdout 输出、退出码 0，不要求先给必填参数。
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{USAGE}");
+        return Ok(0);
     }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("ohoutrans-inchworm {}", env!("CARGO_PKG_VERSION"));
+        return Ok(0);
+    }
+
+    let mut cli = Cli::new(args);
     let reads_fasta = cli.value_flag("--reads")?;
     let kmers_fasta = cli.value_flag("--kmers")?;
     if reads_fasta.is_none() && kmers_fasta.is_none() {

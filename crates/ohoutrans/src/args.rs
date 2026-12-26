@@ -191,15 +191,105 @@ pub struct OhoutransArgs {
     pub gap_close_spades: bool,
 }
 
-/// `--max_memory 10G` → 字节。镜像原版 L1156 `^(\d+)G`（大小写不敏感）;
-/// 其余格式报错（L1174 "must specify max memory ... eg. --max_memory 10G"）。
+/// `--help` / `-h` 输出文本（与 README 同步维护; 覆盖主流程真实参数与默认值）。
+pub fn help_text() -> String {
+    format!(
+        "ohoutrans {} — de novo RNA-seq transcriptome assembler\n\
+         \n\
+         Usage:\n\
+         \x20 ohoutrans --seqType <fq|fa> (--left R1 --right R2 | --single SE) --max_memory <NG> --output <path> [options]\n\
+         \n\
+         All value flags also accept --name=value syntax. Gzip input is auto-detected.\n\
+         \n\
+         Required:\n\
+         \x20 --seqType <fq|fa>          Input format: FASTQ (fq) or FASTA (fa)\n\
+         \x20 --left / --right <files>   Paired-end R1/R2 files (comma-separated for multiple files)\n\
+         \x20 --single <files>           Single-end reads (comma-separated; cannot mix with PE)\n\
+         \x20 --max_memory <NG>          Memory budget guardrail: positive integer + G (e.g. 32G).\n\
+         \x20                            Checked before normalization and k-mer counting.\n\
+         \x20 --output <path>            Output prefix (see Outputs below for exact locations)\n\
+         \n\
+         Library and runtime:\n\
+         \x20 --SS_lib_type <type>       Strand-specific library: FR|RF (PE only) or F|R (SE only).\n\
+         \x20                            Default: unset (unstranded)\n\
+         \x20 --CPU <N>                  Worker threads (default: 2). More threads also use more RAM.\n\
+         \x20 --scratch <dir>            Intermediates and .ok checkpoint directory.\n\
+         \x20                            Default: ${{TMPDIR:-/tmp}}/ohoutrans-<output hash>/\n\
+         \x20                            (falls back to --output if TMPDIR is unwritable or too small)\n\
+         \x20 --no_cleanup               Keep large temp files (both.fa, left/right.fa, count caches,\n\
+         \x20                            and normalized .fq for FASTQ input)\n\
+         \x20 --inchworm_cpu <N>         Inchworm stage threads (default: min(6, CPU))\n\
+         \x20 --bfly_stack_mb <MB>       Path-search worker stack size (default: 256)\n\
+         \n\
+         k-mer size (multi-k is on by default):\n\
+         \x20 --multi-k auto|<k1,k2,...> Default: auto. Samples read length and picks odd k values\n\
+         \x20                            (top k capped at 63: e.g. 76bp -> [29,37], 150bp -> [49,63]).\n\
+         \x20                            Explicit list: strictly increasing integers in 15..=127.\n\
+         \x20                            Conflicts with --KMER_SIZE, --no-multi-k, --recursive.\n\
+         \x20 --no-multi-k               Single-k mode using --KMER_SIZE (default 25)\n\
+         \x20 --KMER_SIZE <k>            k in 1..=127 (alias: __KMER_SIZE). Given alone, implies\n\
+         \x20                            single-k mode and prints a warning\n\
+         \n\
+         Assembly and normalization:\n\
+         \x20 --min_contig_length <bp>   Minimum output transcript length (default: 200, min: 100)\n\
+         \x20 --min_kmer_count <N>       Minimum k-mer count (alias: --min_kmer_cov; default: 1)\n\
+         \x20 --no_normalize_reads       Skip read normalization (default: on)\n\
+         \x20 --normalize_max_read_cov   Max k-mer coverage kept by normalization (default: 200)\n\
+         \x20 --group_pairs_distance     Read-pair grouping distance (default: 500)\n\
+         \x20 --max_reads_per_graph      Max reads per graph component (default: 200000)\n\
+         \n\
+         De-redundancy (regroup — ON by default):\n\
+         \x20 --no-regroup               Turn off de-redundancy (only full fasta + gene_trans_map)\n\
+         \x20 --principal-min-len <bp>   Minimum representative length in principal.fa\n\
+         \x20                            (default: 500; 0 = no length gate)\n\
+         \x20 --principal-min-supp <N>   Minimum read votes in principal.fa (default: 10; 0 = off).\n\
+         \x20                            0 also disables raw-read voting (picks longest sequence)\n\
+         \x20 --regroup-cov <0..1>       Family merge coverage threshold (default: 0.7;\n\
+         \x20                            lower = more merging, fewer families)\n\
+         \n\
+         Advanced (defaults recommended):\n\
+         \x20 --path-engine <engine>     classic (default) | rnaspades | gtasm (requires --gt-weights;\n\
+         \x20                            validated on single k=25; not for --recursive)\n\
+         \x20 --recursive                Partitioned re-assembly (single-k only; cannot combine\n\
+         \x20                            with --multi-k or non-classic --path-engine)\n\
+         \x20 --gap-close-spades         PE-only gap closing pass (default: off)\n\
+         \x20 --graph-clean-rnaspades    Extra graph cleanup pass (default: off)\n\
+         \x20 --stitch                   Post-harvest split-read stitching (default: off)\n\
+         \n\
+         Outputs (for --output /dir/sample, files land in /dir next to sample/, not inside it):\n\
+         \x20 sample.ohoutrans.principal.fa           De-redundant representatives (gene sets, BUSCO)\n\
+         \x20 sample.ohoutrans.fasta                   Full transcript set, all isoforms (quantification)\n\
+         \x20 sample.ohoutrans.family_map              TSV: family_id <TAB> transcript_name\n\
+         \x20 sample.ohoutrans.fasta.gene_trans_map    TSV: gene_id <TAB> transcript_name\n\
+         \n\
+         Notes:\n\
+         \x20 - Resume: rerun with the same --output (and same --scratch, if given); stages with .ok\n\
+         \x20   markers are skipped. Use a fresh --output if inputs or upstream settings change.\n\
+         \x20 - Not supported: long reads, genome-guided/DNA assembly, bowtie/salmon flags\n\
+         \x20   (do NOT pass --no_bowtie or --no_salmon — unknown flags are errors).\n\
+         \n\
+         Miscellaneous:\n\
+         \x20 -h, --help      Print this help message and exit\n\
+         \x20 -V, --version   Print version and exit\n\
+         \n\
+         Repository: https://github.com/shengxinzhuan/ohoutrans\n",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// `--max_memory 10G` → 字节。只接受正整数加 `G`/`g`（按 1024³ 计），拒绝 0、
+/// 小数、非 G 单位和 u64 溢出；报错直接说明合法格式并回显错误输入。
 fn parse_max_memory(v: &str) -> Result<u64, CliError> {
     let body = v.strip_suffix(['G', 'g']).filter(|s| !s.is_empty());
-    match body.and_then(|s| s.parse::<u64>().ok()) {
-        Some(g) => Ok(g * 1024 * 1024 * 1024),
-        _ => Err(CliError::usage(
-            "Error, must specify max memory for jellyfish to use, eg.  --max_memory 10G",
-        )),
+    match body
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|g| *g > 0)
+        .and_then(|g| g.checked_mul(1024 * 1024 * 1024))
+    {
+        Some(bytes) => Ok(bytes),
+        None => Err(CliError::usage(format!(
+            "Error, --max_memory must be a positive integer followed by G (e.g. --max_memory 32G); got '{v}'"
+        ))),
     }
 }
 
@@ -1082,5 +1172,50 @@ mod tests {
         // 单独 --recursive / 单独 --multi-k 均不受影响
         assert!(parse_args(&argv(&["--recursive"])).is_ok());
         assert!(parse_args(&argv(&["--multi-k", "21,25"])).is_ok());
+    }
+
+    #[test]
+    fn max_memory_error_message_clean_and_strict() {
+        let a = parse_args(&argv(&[])).unwrap();
+        assert_eq!(a.max_memory, 2 * 1024 * 1024 * 1024);
+        for bad in ["0G", "0g", "1.5G", "10M", "G", "-4G", "18446744073709551615G"] {
+            let mut v = argv(&[]);
+            let pos = v.iter().position(|x| x == "--max_memory").unwrap();
+            v[pos + 1] = bad.to_string();
+            let e = parse_args(&v).unwrap_err();
+            assert!(e.usage, "max_memory {bad} must be rejected");
+            assert!(
+                !e.msg.to_lowercase().contains("jellyfish"),
+                "no legacy tool name in error: {}",
+                e.msg
+            );
+            assert!(e.msg.contains(bad), "error echoes bad value: {}", e.msg);
+            assert!(e.msg.contains("32G"), "error gives valid example: {}", e.msg);
+        }
+        assert_eq!(parse_max_memory("32g").unwrap(), 32 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn help_text_covers_defaults_and_no_jellyfish() {
+        let h = help_text();
+        for needle in [
+            env!("CARGO_PKG_VERSION"),
+            "--seqType",
+            "--max_memory",
+            "--scratch",
+            "--multi-k",
+            "15..=127",
+            "--no-multi-k",
+            "--KMER_SIZE",
+            "--no-regroup",
+            "--principal-min-len",
+            "--principal-min-supp",
+            "sample.ohoutrans.principal.fa",
+            "sample.ohoutrans.fasta",
+            "--version",
+        ] {
+            assert!(h.contains(needle), "help missing {needle}");
+        }
+        assert!(!h.to_lowercase().contains("jellyfish"));
     }
 }

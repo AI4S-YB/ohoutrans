@@ -42,7 +42,11 @@ const USAGE: &str = "用法: ohoutrans-chrysalis <子命令> [参数]
   quantify-graph      -g <graph.tmp> -i <reads.tmp> -o <graph.out> [-k 24] [-strand]
                       [-max_reads 200000] [-no_cleanup]
   chrysalis-all       -i <iworm.fa> -r <reads.fa> -o <outdir> [--SS] [-L 200] [-p 50]
-                      [-N 1000] [--max_reads 200000] [-t N]";
+                      [-N 1000] [--max_reads 200000] [-t N]
+                      [-multi_kmer] [-glue_factor 0.05] [-min_glue 2] [-max_cluster_size 25]
+选项:
+  -h, --help      打印本帮助并退出
+  -V, --version   打印版本号并退出";
 
 // 全局 mimalloc（与 ohoutrans 一致; 实测大幅降低 minor page fault 与 sys time）。
 #[global_allocator]
@@ -54,6 +58,14 @@ fn main() {
 }
 
 fn run(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{USAGE}");
+        return 0;
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("ohoutrans-chrysalis {}", env!("CARGO_PKG_VERSION"));
+        return 0;
+    }
     let Some((sub, rest)) = args.split_first() else {
         eprintln!("{USAGE}");
         return 2;
@@ -279,6 +291,11 @@ fn cmd_chrysalis_all(cli: &mut Cli) -> Result<(), CliError> {
     let graphs_per = cli.uint_flag("-N", 1000usize)?;
     let max_reads = cli.int_flag("--max_reads", 200_000i64)?;
     let threads = cli.uint_flag("-t", 1u32)?;
+    let multi_kmer = cli.bool_flag("-multi_kmer");
+    let weld_glue_factor = cli.float_flag("-glue_factor", 0.05f64)?;
+    let weld_min_glue = cli.uint_flag("-min_glue", 2u32)?;
+    let cluster_max_size = cli.uint_flag("-max_cluster_size", 25usize)?;
+    // 必须在消费完全部已知参数之后再 finish 校验未知参数，否则上面几个旗标会被误判残留。
     cli.finish()?;
 
     // 全链编排上移到库层 run_chrysalis_pipeline（CLI/测试同入口）
@@ -299,12 +316,12 @@ fn cmd_chrysalis_all(cli: &mut Cli) -> Result<(), CliError> {
             threads: threads as usize,
             skip_quantify: false,
             graph_clean_rnaspades: false, // 子命令工具不暴露清理开关（默认关）
-            rtt_multi_kmer: cli.bool_flag("-multi_kmer"),
-            weld_glue_factor: cli.float_flag("-glue_factor", 0.05f64)?,
-            weld_min_glue: cli.uint_flag("-min_glue", 2u32)?,
-            cluster_max_size: cli.uint_flag("-max_cluster_size", 25usize)?,
+            rtt_multi_kmer: multi_kmer,
+            weld_glue_factor,
+            weld_min_glue,
+            cluster_max_size,
             weld_reads_path: None,
-            gap_close_spades: false,      // 子命令工具不暴露缝合开关（默认关）
+            gap_close_spades: false, // 子命令工具不暴露缝合开关（默认关）
         },
     )?;
     Ok(())
