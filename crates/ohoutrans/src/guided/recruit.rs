@@ -13,11 +13,85 @@ use ohoutrans_common::io_util::open_maybe_gz;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
-use super::anchors::{locus_vote_for_seq, pick_locus_by_votes, LocusIndex};
+use super::anchors::{locus_vote_for_seq, pick_locus_by_votes, ContigSegment, LocusIndex};
+use super::kmer2::for_each_canon_u64;
 use super::reference::SeqList;
 
 pub const NBINS: usize = 64;
 const BATCH_PAIRS: usize = 8192;
+const CONTIG_KMER_SHARED: u32 = u32::MAX;
+
+/// 样本 contig 中介锚点索引：已定位到基因位点的样本 contig 区间 k-mer → 其归属位点。
+/// 样本 read 与样本 contig 是纯样本对样本精确匹配，不受跨物种参考 DNA 分歧影响，可纠正跨物种 DNA 分箱错配。
+/// 跨位点 contig 共享的 k-mer 标记为 `CONTIG_KMER_SHARED` 并在查询时忽略，避免串位点。
+pub struct ContigAnchorIndex {
+    pub k: usize,
+    map: FxHashMap<u64, u32>,
+}
+
+impl ContigAnchorIndex {
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[inline]
+    pub fn lookup(&self, canon: u64) -> Option<u32> {
+        match self.map.get(&canon).copied() {
+            Some(v) if v != CONTIG_KMER_SHARED => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn build(segments: &[ContigSegment], contigs_seqs: &SeqList, k: usize) -> Self {
+        let k = k.min(31);
+        let mut map: FxHashMap<u64, u32> = FxHashMap::default();
+        for s in segments {
+            let ci = s.contig_idx as usize;
+            if ci >= contigs_seqs.len() {
+                continue;
+            }
+            let ctg = contigs_seqs.get(ci);
+            let cstart = (s.ctg_pos_fwd as usize).min(ctg.len());
+            let cend = (cstart + s.len as usize).min(ctg.len());
+            if cend <= cstart {
+                continue;
+            }
+            let li = s.locus_idx;
+            for_each_canon_u64(&ctg[cstart..cend], k, |_, canon, _| {
+                match map.get_mut(&canon) {
+                    None => {
+                        map.insert(canon, li);
+                    }
+                    Some(prev) => {
+                        if *prev != li {
+                            *prev = CONTIG_KMER_SHARED;
+                        }
+                    }
+                }
+            });
+        }
+        map.retain(|_, v| *v != CONTIG_KMER_SHARED);
+        Self { k, map }
+    }
+
+    fn votes_for_seq(&self, seq: &[u8], stride: usize, votes: &mut FxHashMap<u32, u32>) {
+        if seq.len() < self.k {
+            return;
+        }
+        let st = stride.max(1);
+        for_each_canon_u64(seq, self.k, |off, canon, _| {
+            if off % st == 0 {
+                if let Some(li) = self.lookup(canon) {
+                    *votes.entry(li).or_insert(0) += 1;
+                }
+            }
+        });
+    }
+}
 
 /// 支持 `fq`（严格 4 行）与 `fa` 的可复用缓冲流式读取器。
 pub struct StreamSeqReader {
@@ -208,6 +282,8 @@ pub fn run_recruit(
         bins_dir,
         pool,
         None,
+        None,
+        8,
     )
 }
 
@@ -228,6 +304,8 @@ pub fn run_recruit_with_unrec(
     bins_dir: &Path,
     pool: &rayon::ThreadPool,
     unrec_dir: Option<&Path>,
+    contig_index: Option<&ContigAnchorIndex>,
+    contig_min_anchors: usize,
 ) -> Result<RecruitStats, CommonError> {
     if bins_dir.exists() {
         fs::remove_dir_all(bins_dir)?;
@@ -297,8 +375,13 @@ pub fn run_recruit_with_unrec(
                 (0..n1)
                     .into_par_iter()
                     .map_init(
-                        || (FxHashMap::<u32, u32>::default(), FxHashMap::<u32, u32>::default(), FxHashMap::<u32, u32>::default()),
-                        |(m1, m2, mp), i| {
+                        || (
+                            FxHashMap::<u32, u32>::default(),
+                            FxHashMap::<u32, u32>::default(),
+                            FxHashMap::<u32, u32>::default(),
+                            FxHashMap::<u32, u32>::default(),
+                        ),
+                        |(m1, m2, mp, mc), i| {
                             let s1 = b1.get(i);
                             let s2 = if paired { b2.get(i) } else { &[][..] };
                             m1.clear();
@@ -318,8 +401,27 @@ pub fn run_recruit_with_unrec(
                             }
                             let pair_l = pick_locus_by_votes(mp, min_anchors, margin);
 
+                            // 样本 contig 中介投票（R1+R2 合并票）：样本对样本精确匹配
+                            let pair_cl: Option<usize> = if let Some(cidx) = contig_index {
+                                if !cidx.is_empty() {
+                                    mc.clear();
+                                    cidx.votes_for_seq(s1, 2, mc);
+                                    if paired {
+                                        cidx.votes_for_seq(s2, 2, mc);
+                                    }
+                                    pick_locus_by_votes(mc, contig_min_anchors.max(1), margin)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+
                             let (da, db): (Option<usize>, Option<usize>) =
-                                if let (Some(a), Some(b)) = (l1, l2) {
+                                if let Some(lc) = pair_cl {
+                                    // contig 强重叠证据优先于跨物种参考 DNA 票，直接归属 contig 所在位点
+                                    (Some(lc), None)
+                                } else if let (Some(a), Some(b)) = (l1, l2) {
                                     if a != b {
                                         // 两端各自强指向不同基因：交叉双写进两个 bin 作桥接
                                         (Some(a), Some(b))
@@ -577,7 +679,7 @@ mod tests {
         let ud = tmp.join("unrec");
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         let st = run_recruit_with_unrec(
-            &[fq1], &[fq2], &[], true, &idx, 1, 3, 2.0, 1_000_000, &bins, &pool, Some(&ud),
+            &[fq1], &[fq2], &[], true, &idx, 1, 3, 2.0, 1_000_000, &bins, &pool, Some(&ud), None, 8,
         ).unwrap();
         assert_eq!(st.pairs_seen, 100);
         assert_eq!(st.unrec_items, 40, "40 对完全无关 reads 应进入未招募分片");
@@ -592,6 +694,82 @@ mod tests {
             }
         }
         assert_eq!(n_unrec_seqs, 80);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn contig_anchor_index_recovers_divergent_reads_and_shared_filtered() {
+        use crate::guided::anchors::SegSource;
+        // 样本 contig 600bp；参考 locus 序列与其有 ~20% 碱基分歧 → 参考 21bp DNA 锚点大量失配
+        let sample_contig = make_nonrepetitive(600, 4242);
+        let mut ref_seq = sample_contig.clone();
+        let mut st = 888u64;
+        for b in &mut ref_seq {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            if (st >> 32) % 100 < 20 {
+                *b = match *b { b'A' => b'G', b'G' => b'A', b'C' => b'T', _ => b'C' };
+            }
+        }
+        let catalog = RefCatalog {
+            loci: vec![
+                RefLocus { id: "L0".into(), exonic_seq: ref_seq, exon_ranges: vec![(0, 600)], junc_spans: vec![], ann_exon_adj: vec![], ref_protein: vec![], protein_seg_aa: vec![], protein_seg_nt0: vec![] },
+            ],
+            junc_arena: vec![],
+            is_genome: true,
+        };
+        let lidx = LocusIndex::build(&catalog, 21);
+
+        let mut cseqs = SeqList::new();
+        cseqs.push(&sample_contig);
+        let segs = vec![ContigSegment {
+            contig_idx: 0, locus_idx: 0, ctg_pos_fwd: 0, len: 600, minus: false,
+            locus_start: Some(0), anchors: 50, source: SegSource::Dna,
+        }];
+        let cidx = ContigAnchorIndex::build(&segs, &cseqs, 21);
+        assert!(!cidx.is_empty());
+
+        // 奇偶起始偏移都测（保证奇数起始 read 也能投出足够多的票）
+        let tmp = std::env::temp_dir().join(format!("ohoutrans-cidx-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let fq1 = tmp.join("r1.fq");
+        let fq2 = tmp.join("r2.fq");
+        let mut w1 = String::new();
+        let mut w2 = String::new();
+        for i in 0..200 {
+            let s = 5 + (i % 3); // 混合奇偶偏移
+            let a = &sample_contig[s..s + 100];
+            let b = &sample_contig[s + 150..s + 250];
+            w1.push_str(&format!("@p{i}/1\n{}\n+\n{}\n", std::str::from_utf8(a).unwrap(), "I".repeat(100)));
+            w2.push_str(&format!("@p{i}/2\n{}\n+\n{}\n", std::str::from_utf8(b).unwrap(), "I".repeat(100)));
+        }
+        fs::write(&fq1, w1).unwrap();
+        fs::write(&fq2, w2).unwrap();
+
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let bins_no = tmp.join("bins_no");
+        let st_no = run_recruit_with_unrec(
+            &[fq1.clone()], &[fq2.clone()], &[], true, &lidx, 1, 2, 2.0, 1_000_000, &bins_no, &pool, None, None, 8,
+        ).unwrap();
+        let bins_yes = tmp.join("bins_yes");
+        let st_yes = run_recruit_with_unrec(
+            &[fq1], &[fq2], &[], true, &lidx, 1, 2, 2.0, 1_000_000, &bins_yes, &pool, None, Some(&cidx), 8,
+        ).unwrap();
+
+        assert!(st_no.items_written < 30, "20% DNA 分歧下参考锚点本身应很难招到（实际 {}）", st_no.items_written);
+        assert!(st_yes.items_written >= 180, "contig 中介投票应把绝大多数分歧 reads 吸回 locus 0（实际 {}）", st_yes.items_written);
+        assert!(st_yes.unrec_items <= 10);
+
+        // 跨位点共享 k-mer 不应被索引：再加一条完全相同序列的 contig 分给 locus 1 后索引应为空
+        let mut loci2_l = catalog;
+        loci2_l.loci.push(RefLocus { id: "L1".into(), exonic_seq: make_nonrepetitive(100, 7), exon_ranges: vec![(0, 100)], junc_spans: vec![], ann_exon_adj: vec![], ref_protein: vec![], protein_seg_aa: vec![], protein_seg_nt0: vec![] });
+        let mut segs2 = segs.clone();
+        let mut cseqs2 = SeqList::new();
+        cseqs2.push(&sample_contig);
+        cseqs2.push(&sample_contig);
+        segs2.push(ContigSegment { contig_idx: 1, locus_idx: 1, ctg_pos_fwd: 0, len: 600, minus: false, locus_start: Some(0), anchors: 50, source: SegSource::Dna });
+        let cidx2 = ContigAnchorIndex::build(&segs2, &cseqs2, 21);
+        assert!(cidx2.is_empty(), "跨位点共享的 contig k-mer 必须被过滤掉，不得投给单个位点");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -501,6 +501,32 @@ pub(crate) fn irke_local_clean_contigs(
 //   去完全相同 + 去被包含片段 + 去近一致变体（长度差 <4% 且对齐一致度 ≥99.5%），保留真正的独立剪接异构体。
 // ============================================================================
 
+fn union_plus_bp(slices: &[ProjSeg], ref_len: usize) -> usize {
+    let mut ivs: Vec<(usize, usize)> = slices
+        .iter()
+        .filter(|s| s.plus && s.l_hi > s.l_lo)
+        .map(|s| (s.l_lo.min(ref_len), s.l_hi.min(ref_len)))
+        .filter(|&(a, b)| b > a)
+        .collect();
+    if ivs.is_empty() {
+        return 0;
+    }
+    ivs.sort_unstable();
+    let mut tot = 0usize;
+    let mut cs = ivs[0].0;
+    let mut ce = ivs[0].1;
+    for &(s, e) in &ivs[1..] {
+        if s > ce {
+            tot += ce - cs;
+            cs = s;
+            ce = e;
+        } else if e > ce {
+            ce = e;
+        }
+    }
+    tot + (ce - cs)
+}
+
 struct IsoPathState {
     path: Vec<u32>,
     plen: usize, // 真实序列 bp 长度（用于 min_len 过滤）
@@ -530,31 +556,53 @@ impl std::cmp::Ord for IsoPathState {
     }
 }
 
-fn union_plus_bp(slices: &[ProjSeg], ref_len: usize) -> usize {
-    let mut ivs: Vec<(usize, usize)> = slices
+/// 净外显子有效碱基分：候选序列在参考外显子轴上实际投影匹配的去重 query 碱基数，减去相邻块间
+/// 「query 插入长度显著大于参考轴间距」的非外显子插入长度（未剪接内含子插入的典型特征）。
+/// 只用于候选排序选优，绝不修改序列本身任何一个碱基。
+fn clean_exon_score(s_len: usize, slices: &[ProjSeg], min_len_for_insert: usize) -> usize {
+    let mut qs: Vec<(usize, usize, usize, usize)> = slices
         .iter()
-        .filter(|s| s.plus && s.l_hi > s.l_lo)
-        .map(|s| (s.l_lo.min(ref_len), s.l_hi.min(ref_len)))
-        .filter(|&(a, b)| b > a)
+        .filter(|s| s.plus && s.q_hi > s.q_lo && s.l_hi > s.l_lo)
+        .map(|s| (s.q_lo, s.q_hi, s.l_lo, s.l_hi))
         .collect();
-    if ivs.is_empty() {
+    if qs.is_empty() {
         return 0;
     }
-    ivs.sort_unstable();
-    let mut tot = 0usize;
-    let mut cs = ivs[0].0;
-    let mut ce = ivs[0].1;
-    for &(s, e) in &ivs[1..] {
-        if s > ce {
-            tot += ce - cs;
-            cs = s;
-            ce = e;
-        } else if e > ce {
-            ce = e;
+    qs.sort_unstable_by_key(|x| x.0);
+    // merge query-overlapping slices, tracking representative locus interval
+    let mut merged: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(qs.len());
+    for b in qs {
+        if let Some(last) = merged.last_mut() {
+            if b.0 <= last.1 + 4 {
+                if b.1 > last.1 {
+                    last.1 = b.1;
+                    last.3 = last.3.max(b.3);
+                }
+                continue;
+            }
+        }
+        merged.push(b);
+    }
+    let mut q_bp = 0usize;
+    let mut ins_pen = 0usize;
+    for (i, &(q0, q1, l0, _l1)) in merged.iter().enumerate() {
+        q_bp += q1 - q0;
+        if i > 0 {
+            let prev = merged[i - 1];
+            if q0 > prev.1 {
+                let gap_q = q0 - prev.1;
+                let gap_l = l0.saturating_sub(prev.3);
+                let excess = gap_q.saturating_sub(gap_l);
+                if excess > min_len_for_insert {
+                    ins_pen += excess;
+                }
+            }
         }
     }
-    tot + (ce - cs)
+    let _ = s_len;
+    q_bp.saturating_sub(ins_pen)
 }
+
 
 /// 判断两条长度相近的序列是否只是微差变体（最佳无缺口偏移对齐一致度 >= 0.995 且重叠 >= 92% 较短长度）。
 fn is_near_variant(a: &[u8], b: &[u8]) -> bool {
@@ -865,11 +913,11 @@ fn assemble_locus_isoforms_v2(
     }
 
     let mut cand_seqs: Vec<Vec<u8>> = Vec::new();
-    let mut cand_refbp: Vec<usize> = Vec::new();
+    let mut cand_exscore: Vec<usize> = Vec::new();
     let mut cand_minrd: Vec<u32> = Vec::new();
     let mut seen_fp: FxHashSet<u64> = FxHashSet::default();
 
-    let add_cand = |path: &[u32], cand_seqs: &mut Vec<Vec<u8>>, cand_refbp: &mut Vec<usize>, cand_minrd: &mut Vec<u32>, seen_fp: &mut FxHashSet<u64>| {
+    let add_cand = |path: &[u32], cand_seqs: &mut Vec<Vec<u8>>, cand_exscore: &mut Vec<usize>, cand_minrd: &mut Vec<u32>, seen_fp: &mut FxHashSet<u64>| {
         let mut s: Vec<u8> = Vec::new();
         let mut mrd = u32::MAX;
         for &uid in path {
@@ -897,14 +945,14 @@ fn assemble_locus_isoforms_v2(
             return;
         }
         let slices = project_to_ref_map(&ref_map, locus_seq.len(), &s, p.map_k);
-        let rbp = union_plus_bp(&slices, locus_seq.len());
+        let exscore = clean_exon_score(s.len(), &slices, 60);
         cand_seqs.push(s);
-        cand_refbp.push(rbp);
+        cand_exscore.push(exscore);
         cand_minrd.push(if mrd == u32::MAX { 1 } else { mrd });
     };
 
     for tp in &term_paths {
-        add_cand(tp, &mut cand_seqs, &mut cand_refbp, &mut cand_minrd, &mut seen_fp);
+        add_cand(tp, &mut cand_seqs, &mut cand_exscore, &mut cand_minrd, &mut seen_fp);
     }
     // 直接加入干净的输入 contig 序列本身（IRKE 干净 contig + 定位 contig 片段）：
     // 避免把本来干净的完整样本 contig 拆成 k-mer 后在微分支里重组变形。
@@ -932,7 +980,7 @@ fn assemble_locus_isoforms_v2(
             continue;
         }
         let slices = project_to_ref_map(&ref_map, locus_seq.len(), cs, p.map_k);
-        let rbp = union_plus_bp(&slices, locus_seq.len());
+        let exscore = clean_exon_score(cs.len(), &slices, 60);
         let mut rvals: Vec<u32> = Vec::new();
         let mut idx = 0usize;
         for_each_canon_u64(cs, k, |_, canon, _| {
@@ -944,14 +992,14 @@ fn assemble_locus_isoforms_v2(
         rvals.sort_unstable();
         let mrd = if rvals.is_empty() { p.min_cov.max(1) } else { rvals[rvals.len() / 2].max(1) };
         cand_seqs.push(cs.to_vec());
-        cand_refbp.push(rbp);
+        cand_exscore.push(exscore);
         cand_minrd.push(mrd);
     }
 
     let mut order: Vec<usize> = (0..cand_seqs.len()).collect();
     order.sort_by(|&a, &b| {
-        cand_refbp[b]
-            .cmp(&cand_refbp[a])
+        cand_exscore[b]
+            .cmp(&cand_exscore[a])
             .then(cand_seqs[b].len().cmp(&cand_seqs[a].len()))
             .then(cand_minrd[b].cmp(&cand_minrd[a]))
             .then(cand_seqs[a].cmp(&cand_seqs[b]))

@@ -41,6 +41,17 @@ pub enum GuidedEngine {
     Graph,
 }
 
+/// contig 中介投票招募开关（`--contig-recruit auto|on|off`，默认 `auto`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContigRecruitMode {
+    /// 非 DNA 通道单独定位 contig 占比超过阈值（4%）时自动开启，否则关闭（跨物种分歧自适应）。
+    Auto,
+    /// 强制开启。
+    On,
+    /// 强制关闭（纯参考 DNA 锚点招募）。
+    Off,
+}
+
 /// `--multi-k`（**Rust 版扩展**, rnaSPAdes 式多 k 迭代 + trusted contig 注入）。
 /// **缺省（无任何相关 flag）= Auto**（2026-08-30 转正为默认: 三数据集交叉验证
 /// 为净增益, 见 docs/opt-log.md「multi-k 转正为默认」）; `--no-multi-k` /
@@ -221,6 +232,10 @@ pub struct OhoutransArgs {
     pub unrec_min_contig: usize,
     pub guided_seed_k: usize,
     pub guided_min_anchors: usize,
+    /// contig 中介投票招募模式（默认 `auto`：非 DNA 定位 contig 占比 >4% 时开启，`--no-contig-recruit` 强制关）。
+    pub guided_contig_recruit: ContigRecruitMode,
+    /// contig 中介投票的最低命中 k-mer 票数（`--contig-recruit-min-anchors`，默认 8）。
+    pub guided_contig_min_anchors: usize,
     pub guided_read_min_anchors: usize,
     pub guided_min_margin: f64,
     pub guided_cluster_tol: i64,
@@ -314,6 +329,9 @@ pub fn help_text() -> String {
          \x20 --guided-witness-cov <N>  graph engine sample witness min read count (default: 2)\n\
          \x20 --no-unrec-rescue        Disable de novo + miniprot rescue of unrecruited reads (default ON)\n\
          \x20 --unrec-min-contig <bp>  Min unitig length from unrecruited reads sent to miniprot (default: 120, min: 60)\n\
+         \x20 --contig-recruit <MODE>  Sample-contig-mediated recruitment: auto (default) | on | off\n\
+         \x20 --no-contig-recruit      Shortcut for --contig-recruit off\n\
+         \x20 --contig-recruit-min-anchors <N>  Min sample-contig k-mer votes to recruit read to locus (default: 8, >=2)\n\
          \x20 (more --guided-* tuning flags documented in README; gene outputs <gene>_i1..)\n\
          \n\
          Advanced (defaults recommended):\n\
@@ -627,6 +645,28 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
     let unrec_min_contig = cli.uint_flag("--unrec-min-contig", 120usize)?;
     let guided_seed_k = cli.uint_flag("--guided-seed-k", 21usize)?;
     let guided_min_anchors = cli.uint_flag("--guided-min-anchors", 2usize)?;
+    let no_contig_recruit = cli.bool_flag("--no-contig-recruit");
+    let cr_val_opt = cli.value_flag("--contig-recruit")?;
+    let contig_recruit_explicit = cr_val_opt.is_some();
+    if contig_recruit_explicit && no_contig_recruit {
+        return Err(CliError::usage(
+            "Error, --contig-recruit 与 --no-contig-recruit 不能同时给定".to_string(),
+        ));
+    }
+    let guided_contig_recruit = match cr_val_opt.as_deref() {
+        None => {
+            if no_contig_recruit { ContigRecruitMode::Off } else { ContigRecruitMode::Auto }
+        }
+        Some("auto") => ContigRecruitMode::Auto,
+        Some("on") => ContigRecruitMode::On,
+        Some("off") => ContigRecruitMode::Off,
+        Some(other) => {
+            return Err(CliError::usage(format!(
+                "Error, invalid --contig-recruit value: {other} (must be auto, on, or off)"
+            )));
+        }
+    };
+    let guided_contig_min_anchors = cli.uint_flag("--contig-recruit-min-anchors", 8usize)?;
     let guided_read_min_anchors = cli.uint_flag("--guided-read-min-anchors", 3usize)?;
     let guided_min_margin = cli.float_flag("--guided-min-margin", 2.0f64)?;
     let guided_cluster_tol = cli.int_flag("--guided-cluster-tol", 200i64)?;
@@ -824,6 +864,9 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
             ("--miniprot-keep-frac", cli.was_given("--miniprot-keep-frac")),
             ("--guided-seed-k", cli.was_given("--guided-seed-k")),
             ("--guided-min-anchors", cli.was_given("--guided-min-anchors")),
+            ("--contig-recruit", contig_recruit_explicit),
+            ("--no-contig-recruit", no_contig_recruit),
+            ("--contig-recruit-min-anchors", cli.was_given("--contig-recruit-min-anchors")),
             ("--guided-read-min-anchors", cli.was_given("--guided-read-min-anchors")),
             ("--guided-min-margin", cli.was_given("--guided-min-margin")),
             ("--guided-cluster-tol", cli.was_given("--guided-cluster-tol")),
@@ -900,6 +943,11 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
                 "Error, invalid --guided-local-k {guided_local_k} (must be 15..=31)"
             )));
         }
+        if guided_contig_min_anchors < 2 {
+            return Err(CliError::usage(
+                "Error, --contig-recruit-min-anchors must be >= 2".to_string(),
+            ));
+        }
         if guided_min_cov < 1 || guided_max_isoforms < 1 || guided_max_reads_per_locus < 1 {
             return Err(CliError::usage(
                 "Error, --guided-min-cov / --guided-max-isoforms / --guided-max-reads-per-locus must be >= 1".to_string(),
@@ -950,6 +998,8 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
         unrec_min_contig,
         guided_seed_k,
         guided_min_anchors,
+        guided_contig_recruit,
+        guided_contig_min_anchors,
         guided_read_min_anchors,
         guided_min_margin,
         guided_cluster_tol,

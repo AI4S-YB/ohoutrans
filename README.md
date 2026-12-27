@@ -273,6 +273,7 @@ ohoutrans 默认使用 **多 k 迭代组装**：先用较小的 k 把低覆盖�
    - 输出的转录本碱基**全部来自样本 reads / contig**，不填参考碱基，不因异构体表达量低而按倍数删分支；
    - 同一基因的多条转录本命名为 `<基因ID>_i1`、`<基因ID>_i2`……；
    - **不照抄注释拼转录本**：注释里有但样本没表达的基因不会被强行拼出来，在清单里如实标 `missing`。
+   - **样本 contig 中介投票招募（默认 `auto` 自适应，`--contig-recruit on|off` 手动控制）**：除了用参考基因唯一 DNA k-mer 投票招募 reads，还可以把**已定位到各位点的样本 contig 区间**建「位点唯一 contig k-mer 索引」——样本 read 与样本 contig 之间是**纯样本对样本精确匹配**，不受跨物种参考 DNA 分歧影响。一对 reads 的 contig 重叠票数达到 `--contig-recruit-min-anchors`（默认 8）且 margin 达标时优先归到 contig 所在位点，没强命中再回退参考 DNA 投票。实测本种/近缘种参考下纯 DNA 招募本来就准，加它收益微弱还多花时间；跨物种分歧较大时它能多把一批错配/未分的 reads 拉回正确编码区。**因此默认 `auto` 按 Stage 3「非 DNA 通道单独定位 contig 占比 >4%」自动判断**（实测本种/近缘种约 2%、跨属分歧参考约 10%）：本种自动关闭零额外开销，跨物种分歧大时自动开启。`recruit_mode.txt` 记录实际生效状态，判定变化时自动重算招募，不会误用旧分箱。
 4. **未招募 reads 救援（默认开启，miniprot 可用时自动工作）**：DNA 锚点没招募进任何基因分箱的 reads（跨物种分歧大时这部分比例更高）**不会再被直接丢弃**——它们成对分片保留，分片并行用纯 Rust 紧凑 de Bruijn unitig **自行 de novo** 拼出干净样本 contig（只用样本 reads 碱基），再交给 `miniprot` 把参考蛋白比对上去，按 `cs` 里密码子框可信的连续块沿参考蛋白 N→C 顺序把 contig 切片拼接成**接近参考的剪接路径候选**（`~` 内含子自动跳过、密码子框断裂块自动剔除、旁系得分竞争过滤），并入各基因候选统一去重、命名和统计。断点为独立的 `04b_unrec_rescue.ok` 与 `unrec_candidates.fa`；关闭或没装 miniprot 时不写 `04b` 断点，后续开启会自动重算。
 
 ### 两种参考模式的用法
@@ -355,6 +356,9 @@ ohoutrans \
 | `--guided-include-novel` | 默认关 | 把未定位 novel contig 以 `novgXXXXXX_i1` 并入主 fasta 和 `gene_trans_map` |
 | `--no-unrec-rescue` | 默认关（即救援默认开启） | 关闭「未招募 reads 自行 de novo + miniprot 拆解参考路径」救援通道（miniprot 关闭或不在 PATH 时自动不执行） |
 | `--unrec-min-contig <bp>` | `120` | 未招募 reads 自 de novo unitig 送入 miniprot 的最短长度（`≥60` bp，低于此片段太短不给 miniprot 拆路径） |
+| `--contig-recruit <auto\|on\|off>` | `auto` | 样本 contig 中介投票招募：`auto` = 非 DNA 单独定位 contig 占比 >4% 时自动开启（推荐默认）；`on` = 强制开启（跨物种参考时可指定）；`off` = 强制关闭 |
+| `--no-contig-recruit` | — | `--contig-recruit off` 的快捷写法（与 `--contig-recruit` 同时传会报错） |
+| `--contig-recruit-min-anchors <N>` | `8` | contig 中介投票优先归位所需的最低 k-mer 票数（`≥2`；步长 2 采样，默认 8 票对应约 40–50 bp 精确重叠） |
 
 miniprot 微调参数：`--miniprot-bin`（路径）、`--miniprot-max-intron`（默认 `200000`，传给 `-G`）、`--miniprot-min-contig`（默认 `300` bp，低于此不送 miniprot）、`--miniprot-keep-frac`（默认 `0.5`，同 contig 比对得分竞争保留比）。
 
@@ -548,6 +552,7 @@ ohoutrans 在每个大阶段完成后会写一个 `.ok` 检查点文件（放在
 - **全管线内存布局优化**：reads / contig 序列读取（FASTA arena）、非冗余 k-mer 模板表、图构建的交叉与事件缓冲、regroup 的转录本 k-mer 索引、去冗余统计行与名字集合等，全部改为连续内存块存储，消除百万级 `Vec<Vec<u8>>` / `String` 小对象开销，进一步压低峰值内存。
 - **文档更新**：明确默认交付就是去冗余后的 `principal.fa` 与全量 `ohoutrans.fasta` 并存（以及当前这份重写的中英 README）。
 - **新增有参（参考引导）组装模式（`--ref` / `--gff`，非 Trinity 路线）**：借鉴 reseq2gene 锚点定位与局部位点组装思想并按 RNA-seq 多 isoform 重新设计——支持参考基因组+GFF3/GTF 与参考转录本/CDS FASTA 两类参考；de novo contig 前端复用 ohoutrans 多 k inchworm（可用 `--guided-contigs` 跳过），三通道定位（DNA locus-unique k-mer + 2× margin 防旁系 + 分段投影、纯 Rust 拼接 CDS 6 帧蛋白锚点、miniprot 0.18 `cs` 无缺口块拼接收纳第三通道），原始 reads 锚点投票流式分箱，位点内用 ohoutrans IRKE 延伸干净局部 contig 再做 unitig 图流分解多异构体路径输出（序列全来自样本，不填参考碱基）。默认产出 `<gene>_i<N>` 命名的主转录本与精确两列 `gene_trans_map`（兼容 `regroup`），新增 `gene_manifest.tsv`（`full`/`partial`/`missing`）、`placements.tsv` 和 `novel.fa` 侧车；支持 `.ok` 断点续跑与换参考防串保护。Conda `environment.yml` 同步加入 `bioconda` 源和 `miniprot =0.18`，一键脚本 `--cn-mirror` 同步镜像两个源。
+- **有参跨物种招募与局部候选选优优化**：位点候选排序改为按「净外显子有效碱基分」（投影匹配碱基数减内部非外显子插入惩罚），输出精确剪接链比例提升；新增样本 contig 中介投票招募（`--contig-recruit auto|on|off` 默认 `auto`），按非 DNA 单独定位 contig 占比自适应决定是否让已定位样本 contig 参与 reads 归位（样本对样本匹配抗跨物种 DNA 分歧），本种/近缘种自动走纯 DNA 招募零额外开销，跨物种分歧大的参考自动开启以提升蛋白与全长转录本恢复。
 - **新增未招募 reads 救援通道（默认开启，可 `--no-unrec-rescue` 关闭）**：完全未被 DNA 招募分箱的原始 reads 互补写入 64 个分片，分片并行纯 Rust unitig 自 de novo 拼成样本 contig，再由 `miniprot` 按参考蛋白 `cs` 密码子可信块拆解拼接出接近参考的剪接路径候选（碱基 100% 来自样本 contig，自动跳过 contig 内未剪接 intron、剔除移码块并做旁系 AS 过滤），并入各基因候选统一去重输出；配独立 `04b_unrec_rescue.ok` 断点与 `bins/` 严格互补无重复，`--unrec-min-contig` 控制进 miniprot 的 unitig 最短长度。
 - **位点局部组装求解器重写与 seqid 防呆保护（有参模式）**：重写 `bin` 引擎位点内 unitig 路径求解，修复旧流分解共享边被清零与下标 fallback 造成的内部片段洪水，加入参考外显子轴单调约束与外显子覆盖进度加权，显著提高精确剪接链恢复与输出精度；GFF 基因染色体名在参考基因组中部分找不到时新增醒目 `WARNING`。某植物本种 EviAnn 注释下的实测复现数据见 `docs/guided-benchmark.md`。
 - **有参新增 `--guided-engine bin|graph` 双解图引擎并存**：新增「参考骨架进图 + 双证据 best-first 多路径搜索 + 逐碱基样本见证门控」的 `graph` 引擎（`--guided-ref-weight` 控制参考先验权重 β、`--guided-witness-cov` 控制非干净 contig k-mer 的最低 read 见证深度），与默认 `bin` 引擎共享前端/定位/招募分箱断点，但各自使用独立的 `locus_tx*.fa` 缓存与 `05_locus_asm*.ok` 断点，方便在同一 scratch 上直接 A/B；真实数据对照记录见 `docs/guided-benchmark.md`。

@@ -1193,3 +1193,30 @@ fn unrec_rescue_cli_validation() {
     let c = parse_args(&mk(&["--no-unrec-rescue", "--unrec-min-contig", "100"])).unwrap();
     assert!(c.ref_path.is_none());
 }
+
+
+#[test]
+fn contig_recruit_cli_validation_and_default() {
+    let mk = |extra: &[&str]| -> Vec<String> {
+        let mut v = vec![
+            "--seqType", "fq", "--left", "a.fq", "--right", "b.fq",
+            "--max_memory", "4G", "--output", "o",
+        ];
+        v.extend(extra.iter().copied());
+        v.into_iter().map(String::from).collect()
+    };
+    use ohoutrans::ContigRecruitMode;
+    let d = parse_args(&mk(&["--ref", "r.fa"])).unwrap();
+    assert_eq!(d.guided_contig_recruit, ContigRecruitMode::Auto);
+    assert_eq!(d.guided_contig_min_anchors, 8);
+    let n = parse_args(&mk(&["--ref", "r.fa", "--no-contig-recruit", "--contig-recruit-min-anchors", "12"])).unwrap();
+    assert_eq!(n.guided_contig_recruit, ContigRecruitMode::Off);
+    assert_eq!(n.guided_contig_min_anchors, 12);
+    let f = parse_args(&mk(&["--ref", "r.fa", "--contig-recruit", "on"])).unwrap();
+    assert_eq!(f.guided_contig_recruit, ContigRecruitMode::On);
+    assert!(parse_args(&mk(&["--ref", "r.fa", "--contig-recruit", "foo"])).is_err());
+    assert!(parse_args(&mk(&["--ref", "r.fa", "--contig-recruit", "on", "--no-contig-recruit"])).is_err());
+    assert!(parse_args(&mk(&["--ref", "r.fa", "--contig-recruit-min-anchors", "1"])).is_err());
+    let c = parse_args(&mk(&["--no-contig-recruit"])).unwrap();
+    assert!(c.ref_path.is_none());
+}

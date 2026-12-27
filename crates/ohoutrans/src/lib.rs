@@ -19,4 +19,4 @@ pub mod recursive;
 pub mod regroup;
 pub mod stitch;
 
-pub use args::{parse_args, GuidedEngine, MultiK, OhoutransArgs, PathEngine, SeqType};
+pub use args::{parse_args, ContigRecruitMode, GuidedEngine, MultiK, OhoutransArgs, PathEngine, SeqType};

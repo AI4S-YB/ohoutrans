@@ -398,10 +398,51 @@ pub fn run_guided(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
     let recruit_stats_tsv = guided_dir.join("recruit_stats.tsv");
     let unrec_dir = guided_dir.join("unrecruited");
     let unrec_capture_needed = args.unrec_rescue && args.miniprot && miniprot_bin.is_some();
+    let recruit_mode_file = guided_dir.join("recruit_mode.txt");
+    // auto 模式按「非 DNA 通道单独定位的 contig 占比」判定跨物种分歧：本种/近缘种占比低保持 DNA 招募，
+    // 跨物种分歧大时蛋白/miniprot 补定位占比升高则自动开启 contig 中介投票。
+    let mut any_placed_ctg = vec![false; contigs.len()];
+    let mut dna_placed_ctg = vec![false; contigs.len()];
+    for s in &all_segments {
+        let ci = s.contig_idx as usize;
+        if ci < contigs.len() {
+            any_placed_ctg[ci] = true;
+            if matches!(s.source, anchors::SegSource::Dna) {
+                dna_placed_ctg[ci] = true;
+            }
+        }
+    }
+    let n_placed_any = any_placed_ctg.iter().filter(|&&b| b).count();
+    let n_placed_dna = dna_placed_ctg.iter().filter(|&&b| b).count();
+    drop(any_placed_ctg);
+    drop(dna_placed_ctg);
+    let non_dna_frac = (n_placed_any.saturating_sub(n_placed_dna)) as f64 / n_placed_any.max(1) as f64;
+    let contig_recruit_active = resolve_contig_recruit(args.guided_contig_recruit, non_dna_frac);
+    eprintln!(
+        "-- ohoutrans | contig 中介投票招募：模式 {:?}，非 DNA 单独定位 contig 占比 {:.2}%，本次生效 = {}",
+        args.guided_contig_recruit,
+        non_dna_frac * 100.0,
+        if contig_recruit_active { "开启" } else { "关闭" }
+    );
+    let recruit_mode_cur = format!("contig_recruit={}\n", if contig_recruit_active { 1 } else { 0 });
+    let contig_index_opt: Option<recruit::ContigAnchorIndex> = if contig_recruit_active {
+        let idx = recruit::ContigAnchorIndex::build(&all_segments, &contigs.seqs, args.guided_seed_k);
+        eprintln!(
+            "-- ohoutrans | 有参：样本 contig 中介锚点索引 {} 个位点唯一 k-mer（k={}）",
+            idx.len(), args.guided_seed_k
+        );
+        Some(idx)
+    } else {
+        None
+    };
+    let mode_file_ok = fs::read_to_string(&recruit_mode_file)
+        .map(|s| s == recruit_mode_cur)
+        .unwrap_or(false);
     if checkpoint_exists(&recruit_ok)
         && recruit::bins_dir_complete(&bins_dir)
         && recruit_stats_tsv.is_file()
         && (!unrec_capture_needed || recruit::unrec_shards_complete(&unrec_dir))
+        && mode_file_ok
     {
         eprintln!("---- ohoutrans checkpoint found, skipping: {}", recruit_ok.display());
     } else {
@@ -419,14 +460,19 @@ pub fn run_guided(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
             &bins_dir,
             &pool,
             if unrec_capture_needed { Some(unrec_dir.as_path()) } else { None },
+            contig_index_opt.as_ref(),
+            args.guided_contig_min_anchors,
         )?;
         write_recruit_stats_tsv(&recruit_stats_tsv, st.pairs_seen, st.items_written, &st.per_locus_items)?;
+        fs::write(&recruit_mode_file, &recruit_mode_cur)?;
         run_with_checkpoint(&recruit_ok, "Guided read recruitment done", || Ok(()))?;
         eprintln!(
             "-- ohoutrans | 有参：原始输入 {} 对/条记录中招募写入 {} 个分箱条目，未招募记录 {} 条（互补分片）",
             st.pairs_seen, st.items_written, st.unrec_items
         );
     }
+
+    drop(contig_index_opt); // 招募完成后立即释放样本 contig 索引内存
 
     // ---- 4b. 未招募 reads 救援：自行 de novo 成样本 contig，再用 miniprot 参考蛋白拆解近参考路径 ----
     let unrec_ok = guided_dir.join("04b_unrec_rescue.ok");
@@ -1034,4 +1080,28 @@ fn run_locus_assembly_graph_to_file(
     }
     w.flush()?;
     Ok(())
+}
+
+/// contig 中介招募在 `auto` 模式下的触发阈值：非 DNA 单独定位 contig 占比 >4%（本种/近缘种实测约 2%，跨属参考实测约 9.6%）。
+pub(crate) const CONTIG_RECRUIT_AUTO_NONDNA_FRAC: f64 = 0.04;
+
+pub(crate) fn resolve_contig_recruit(mode: crate::args::ContigRecruitMode, non_dna_frac: f64) -> bool {
+    match mode {
+        crate::args::ContigRecruitMode::Auto => non_dna_frac > CONTIG_RECRUIT_AUTO_NONDNA_FRAC,
+        crate::args::ContigRecruitMode::On => true,
+        crate::args::ContigRecruitMode::Off => false,
+    }
+}
+
+#[cfg(test)]
+mod contig_auto_tests {
+    #[test]
+    fn auto_threshold_resolves_cleanly() {
+        use crate::args::ContigRecruitMode;
+        assert!(!super::resolve_contig_recruit(ContigRecruitMode::Auto, 0.019));
+        assert!(!super::resolve_contig_recruit(ContigRecruitMode::Auto, 0.04));
+        assert!(super::resolve_contig_recruit(ContigRecruitMode::Auto, 0.096));
+        assert!(super::resolve_contig_recruit(ContigRecruitMode::On, 0.01));
+        assert!(!super::resolve_contig_recruit(ContigRecruitMode::Off, 0.50));
+    }
 }
