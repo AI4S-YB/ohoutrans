@@ -256,7 +256,6 @@ pub struct MiniprotRunStats {
     pub n_rescued_contigs: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn run_miniprot_channel(
     catalog: &RefCatalog,
     contigs: &SeqList,
@@ -265,6 +264,22 @@ pub fn run_miniprot_channel(
     work_dir: &Path,
     no_cleanup: bool,
 ) -> Result<(Vec<ContigSegment>, MiniprotRunStats), CommonError> {
+    let (pieces, _recs, stats) = run_miniprot_with_extra(catalog, contigs, placed, p, &[], work_dir, no_cleanup)?;
+    Ok((pieces, stats))
+}
+
+/// 带额外 miniprot CLI 选项的运行入口（供救援通道放宽次级比对输出），并同时返回解析后的 PAF 记录供路径/块使用。
+/// `extra_args` 为空时命令行参数与 `run_miniprot_channel` 完全一致。
+#[allow(clippy::too_many_arguments)]
+pub fn run_miniprot_with_extra(
+    catalog: &RefCatalog,
+    contigs: &SeqList,
+    placed: &[bool],
+    p: &MiniprotParams,
+    extra_args: &[&str],
+    work_dir: &Path,
+    no_cleanup: bool,
+) -> Result<(Vec<ContigSegment>, Vec<PafRec>, MiniprotRunStats), CommonError> {
     fs::create_dir_all(work_dir)?;
     let paf_path = work_dir.join("miniprot.paf");
     let todo: Vec<usize> = (0..contigs.len())
@@ -286,7 +301,7 @@ pub fn run_miniprot_channel(
 
     if todo.is_empty() || query_loci.is_empty() {
         fs::write(&paf_path, b"")?;
-        return Ok((Vec::new(), stats));
+        return Ok((Vec::new(), Vec::new(), stats));
     }
 
     let target_fna = work_dir.join("miniprot_target.fna");
@@ -314,6 +329,7 @@ pub fn run_miniprot_channel(
         .arg(p.cpu.max(1).to_string())
         .arg("-G")
         .arg(p.max_intron.to_string())
+        .args(extra_args.iter())
         .arg(&target_fna)
         .arg(&query_faa)
         .stdout(Stdio::piped())
@@ -341,7 +357,7 @@ pub fn run_miniprot_channel(
     stats.n_paf_records = recs.len();
 
     let segs = pieces_from_records(catalog, contigs, &todo, &recs, p.keep_frac, p.min_block, &mut stats);
-    Ok((segs, stats))
+    Ok((segs, recs, stats))
 }
 
 fn pieces_from_records(

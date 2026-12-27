@@ -477,8 +477,9 @@ pub fn run_guided(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
     // ---- 4b. 未招募 reads 救援：自行 de novo 成样本 contig，再用 miniprot 参考蛋白拆解近参考路径 ----
     let unrec_ok = guided_dir.join("04b_unrec_rescue.ok");
     let unrec_cand_fa = guided_dir.join("unrec_candidates.fa");
+    let unrec_pieces_fa = guided_dir.join("unrec_pieces.fa");
     if unrec_capture_needed && miniprot_bin.is_some() {
-        if checkpoint_exists(&unrec_ok) && unrec_cand_fa.is_file() {
+        if checkpoint_exists(&unrec_ok) && unrec_cand_fa.is_file() && unrec_pieces_fa.is_file() {
             eprintln!("---- ohoutrans checkpoint found, skipping: {}", unrec_ok.display());
         } else {
             let rparams = unrecovered::UnrecRescueParams {
@@ -497,20 +498,22 @@ pub fn run_guided(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
                 &catalog,
                 &unrec_dir,
                 &unrec_cand_fa,
+                &unrec_pieces_fa,
                 &guided_dir.join("unrec_miniprot"),
                 &rparams,
                 &pool,
             )?;
             run_with_checkpoint(&unrec_ok, "Guided unrecruited-read de novo + miniprot rescue done", || Ok(()))?;
             eprintln!(
-                "-- ohoutrans | 未招募救援：载入未招募序列 {} 条 → de novo unitig {} 条（去重 {}）→ miniprot 比对 {} 条记录，拆解近参考路径候选 {} 条（涉及 {} 个位点）",
+                "-- ohoutrans | 未招募救援：载入未招募序列 {} 条 → de novo unitig {} 条（去重 {}）→ miniprot（严格路径+宽松块）比对 {} 条记录，外显子块 {} 个喂入局部组装，长路径候选 {} 条（涉及 {} 个位点）",
                 st.unrec_reads_loaded, st.unitigs_raw, st.unitigs_unique,
-                st.miniprot_paf_records, st.paths_written, st.loci_with_paths
+                st.miniprot_paf_records, st.pieces_emitted, st.paths_written, st.loci_with_paths
             );
         }
     } else {
         // 关闭救援或未启用 miniprot 时写空候选文件并清掉旧 ok，避免下次开启时误命中空结果缓存
         fs::write(&unrec_cand_fa, b"")?;
+        fs::write(&unrec_pieces_fa, b"")?;
         let _ = fs::remove_file(&unrec_ok);
     }
 
@@ -526,6 +529,33 @@ pub fn run_guided(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
             if li < n_loci {
                 unrec_per_locus[li].push(ufa.seq(i).to_vec());
             }
+        }
+    }
+
+    let unrec_pieces_flat = read_fasta_flat(&unrec_pieces_fa)?;
+    let mut unrec_piece_range: Vec<(usize, usize)> = vec![(0, 0); n_loci];
+    {
+        let mut last_li: Option<usize> = None;
+        let mut start_i = 0usize;
+        for i in 0..unrec_pieces_flat.len() {
+            let h = unrec_pieces_flat.name(i);
+            let p0 = h.split(['\t', ' ']).next().unwrap_or(h);
+            let li: usize = p0.strip_prefix('L').unwrap_or(p0).parse().map_err(|_| {
+                CommonError::Parse(format!("unrec_pieces.fa header 非法: {h}"))
+            })?;
+            if li >= n_loci {
+                return Err(CommonError::Parse(format!("unrec_pieces.fa locus 越界: {li}")));
+            }
+            if last_li != Some(li) {
+                if let Some(prev) = last_li {
+                    unrec_piece_range[prev] = (start_i, i);
+                }
+                last_li = Some(li);
+                start_i = i;
+            }
+        }
+        if let Some(prev) = last_li {
+            unrec_piece_range[prev] = (start_i, unrec_pieces_flat.len());
         }
     }
 
@@ -554,8 +584,9 @@ pub fn run_guided(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
     let tx_newer_than_unrec = match (
         fs::metadata(&locus_tx_fa).and_then(|m| m.modified()),
         fs::metadata(&unrec_cand_fa).and_then(|m| m.modified()),
+        fs::metadata(&unrec_pieces_fa).and_then(|m| m.modified()),
     ) {
-        (Ok(a), Ok(b)) => a >= b,
+        (Ok(a), Ok(b), Ok(c)) => a >= b && a >= c,
         _ => false,
     };
     if checkpoint_exists(&locus_asm_ok) && locus_tx_fa.is_file() && tx_newer_than_unrec {
@@ -575,6 +606,8 @@ pub fn run_guided(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
                 &pool,
                 &locus_tx_fa,
                 &unrec_per_locus,
+                &unrec_pieces_flat,
+                &unrec_piece_range,
             )?,
             GuidedEngine::Graph => run_locus_assembly_graph_to_file(
                 args,
@@ -586,6 +619,8 @@ pub fn run_guided(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
                 &pool,
                 &locus_tx_fa,
                 &unrec_per_locus,
+                &unrec_pieces_flat,
+                &unrec_piece_range,
             )?,
         }
         run_with_checkpoint(&locus_asm_ok, "Guided per-locus local assembly done", || Ok(()))?;
@@ -836,6 +871,8 @@ fn run_locus_assembly_to_file(
     pool: &rayon::ThreadPool,
     out_fa_path: &Path,
     unrec_per_locus: &[Vec<Vec<u8>>],
+    unrec_pieces: &reference::FlatFasta,
+    unrec_piece_range: &[(usize, usize)],
 ) -> Result<(), CommonError> {
     let mut segs_sorted = segments.to_vec();
     segs_sorted.sort_by_key(|s| s.locus_idx);
@@ -886,7 +923,9 @@ fn run_locus_assembly_to_file(
         let active: Vec<usize> = (0..n_loci)
             .filter(|&li| {
                 (li % recruit::NBINS == bin_id)
-                    && (!per_locus_reads[li].is_empty() || locus_seg_range[li].0 < locus_seg_range[li].1)
+                    && (!per_locus_reads[li].is_empty()
+                        || locus_seg_range[li].0 < locus_seg_range[li].1
+                        || (li < unrec_piece_range.len() && unrec_piece_range[li].0 < unrec_piece_range[li].1))
             })
             .collect();
         if active.is_empty() {
@@ -898,12 +937,18 @@ fn run_locus_assembly_to_file(
                 .par_iter()
                 .map_init(LocusScratch::new, |lsc, &li| {
                     let (s0, s1) = locus_seg_range[li];
-                    let csegs: Vec<&[u8]> = (s0..s1)
+                    let mut csegs: Vec<&[u8]> = (s0..s1)
                         .map(|i| {
                             let (o, l) = seg_byte_span[i];
                             &seg_bytes_arena[o as usize..(o + l) as usize]
                         })
                         .collect();
+                    if li < unrec_piece_range.len() {
+                        let (u0, u1) = unrec_piece_range[li];
+                        for ui in u0..u1.min(unrec_pieces.len()) {
+                            csegs.push(unrec_pieces.seq(ui));
+                        }
+                    }
                     let res = assemble_locus(
                         &catalog.loci[li].exonic_seq,
                         &per_locus_reads[li],
@@ -962,6 +1007,8 @@ fn run_locus_assembly_graph_to_file(
     pool: &rayon::ThreadPool,
     out_fa_path: &Path,
     unrec_per_locus: &[Vec<Vec<u8>>],
+    unrec_pieces: &reference::FlatFasta,
+    unrec_piece_range: &[(usize, usize)],
 ) -> Result<(), CommonError> {
     let mut segs_sorted = segments.to_vec();
     segs_sorted.sort_by_key(|s| s.locus_idx);
@@ -1012,7 +1059,9 @@ fn run_locus_assembly_graph_to_file(
         let active: Vec<usize> = (0..n_loci)
             .filter(|&li| {
                 (li % recruit::NBINS == bin_id)
-                    && (!per_locus_reads[li].is_empty() || locus_seg_range[li].0 < locus_seg_range[li].1)
+                    && (!per_locus_reads[li].is_empty()
+                        || locus_seg_range[li].0 < locus_seg_range[li].1
+                        || (li < unrec_piece_range.len() && unrec_piece_range[li].0 < unrec_piece_range[li].1))
             })
             .collect();
         if active.is_empty() {
@@ -1024,12 +1073,18 @@ fn run_locus_assembly_graph_to_file(
                 .par_iter()
                 .map_init(graph_decode::GScratch::new, |gsc, &li| {
                     let (s0, s1) = locus_seg_range[li];
-                    let csegs: Vec<&[u8]> = (s0..s1)
+                    let mut csegs: Vec<&[u8]> = (s0..s1)
                         .map(|i| {
                             let (o, l) = seg_byte_span[i];
                             &seg_bytes_arena[o as usize..(o + l) as usize]
                         })
                         .collect();
+                    if li < unrec_piece_range.len() {
+                        let (u0, u1) = unrec_piece_range[li];
+                        for ui in u0..u1.min(unrec_pieces.len()) {
+                            csegs.push(unrec_pieces.seq(ui));
+                        }
+                    }
                     let locus = &catalog.loci[li];
                     let junc_slices: Vec<&[u8]> = locus
                         .junc_spans

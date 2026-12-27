@@ -19,7 +19,7 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 use super::kmer2::{base_bits, decode_fwd, revcomp_val_u64};
-use super::miniprot::{cs_runs, parse_paf, run_miniprot_channel, MiniprotParams, PafRec};
+use super::miniprot::{cs_runs, run_miniprot_with_extra, MiniprotParams, PafRec};
 use super::recruit::NBINS;
 use super::reference::{RefCatalog, SeqList};
 
@@ -47,6 +47,8 @@ pub struct UnrecRescueStats {
     pub miniprot_paf_records: usize,
     pub paths_written: usize,
     pub loci_with_paths: usize,
+    /// 拆出并写入 unrec_pieces.fa 喂给 Stage 5 局部组装的样本外显子块数（每 locus 去重封顶 64 块）。
+    pub pieces_emitted: usize,
 }
 
 fn mask_k(k: usize) -> u64 {
@@ -422,6 +424,7 @@ pub fn run_unrec_rescue(
     catalog: &RefCatalog,
     unrec_dir: &Path,
     out_fa: &Path,
+    out_pieces_fa: &Path,
     mp_work_dir: &Path,
     p: &UnrecRescueParams,
     pool: &rayon::ThreadPool,
@@ -495,6 +498,7 @@ pub fn run_unrec_rescue(
     fs::create_dir_all(mp_work_dir)?;
     if unrec_contigs.is_empty() {
         fs::write(out_fa, b"")?;
+        fs::write(out_pieces_fa, b"")?;
         return Ok(stats);
     }
 
@@ -507,26 +511,106 @@ pub fn run_unrec_rescue(
         keep_frac: p.keep_frac,
     };
     let placed_false = vec![false; unrec_contigs.len()];
-    let (_pieces, mp_stats) = run_miniprot_channel(
+    // 1) 长路径候选沿用严格 miniprot 参数（与 Stage 3 一致的 --outs 默认与次要比对抑制保持 v1 口径）：
+    //    只产数千条高质量样本剪接长路径，避免宽松次级比对产生数万条弱旁系长串直接挤占候选名额。
+    let (_strict_segs, strict_recs, strict_stats) = run_miniprot_with_extra(
         catalog,
         &unrec_contigs,
         &placed_false,
         &mp_params,
-        mp_work_dir,
+        &[],
+        &mp_work_dir.join("strict"),
         p.no_cleanup,
     )?;
-    stats.miniprot_target_contigs = mp_stats.n_target_contigs;
-    stats.miniprot_paf_records = mp_stats.n_paf_records;
+    // 2) 外显子块（喂给 Stage 5 局部 unitig 图当 contig 片段）需要看到同一蛋白的非最佳 contig 局部块：
+    //    未招募/远缘片段大量是覆盖蛋白 20%~40% 的局部编码块，默认 --outs=0.99 会把它们压掉。
+    //    这里单独用宽松次级输出（-p 0.2 -N 100 --outs=0.2 --outc=0.05）拆 cs 外显子块，只进局部图拼接、不直接进候选。
+    let (pieces, _loose_recs, loose_stats) = run_miniprot_with_extra(
+        catalog,
+        &unrec_contigs,
+        &placed_false,
+        &mp_params,
+        &["-p", "0.2", "-N", "100", "--outs=0.2", "--outc=0.05"],
+        &mp_work_dir.join("loose"),
+        p.no_cleanup,
+    )?;
+    stats.miniprot_target_contigs = strict_stats.n_target_contigs;
+    stats.miniprot_paf_records = strict_stats.n_paf_records + loose_stats.n_paf_records;
 
-    let paf_path = mp_work_dir.join("miniprot.paf");
-    let paf_txt = fs::read_to_string(&paf_path)?;
-    let recs = parse_paf(&paf_txt)?;
+    // 把 cs 拆出的有坐标样本外显子块按 locus 写出 unrec_pieces.fa，供 Stage 5 当 contig 片段进局部 unitig 图拼接。
+    // 仅收长度 >= k（k-1 衔接且至少含 1 个图 k-mer 节点）的块；每 locus 内按字节去重且最多保留 64 个不同块防爆。
+    let k_min_piece = p.k.clamp(15, 31);
+    let mut piece_seqs: SeqList = SeqList::new();
+    let mut piece_loci: Vec<u32> = Vec::new();
+    let mut pbuf: Vec<u8> = Vec::new();
+    for pc in &pieces {
+        if (pc.len as usize) < k_min_piece {
+            continue;
+        }
+        let ci = pc.contig_idx as usize;
+        if ci >= unrec_contigs.len() {
+            continue;
+        }
+        pbuf.clear();
+        pc.append_oriented(unrec_contigs.get(ci), &mut pbuf);
+        if pbuf.len() < k_min_piece {
+            continue;
+        }
+        piece_seqs.push(&pbuf);
+        piece_loci.push(pc.locus_idx);
+    }
+    // 按 (li, len desc, 原序号) 排序后每 locus 去重取前 64 块
+    let mut p_ord: Vec<usize> = (0..piece_loci.len()).collect();
+    p_ord.sort_by(|&a, &b| {
+        piece_loci[a]
+            .cmp(&piece_loci[b])
+            .then(piece_seqs.spans[b].1.cmp(&piece_seqs.spans[a].1))
+            .then(a.cmp(&b))
+    });
+    {
+        let fp = File::create(out_pieces_fa)?;
+        let mut w = BufWriter::new(fp);
+        let mut cur_li: Option<u32> = None;
+        let mut cur_cnt = 0usize;
+        let mut fp_seen: rustc_hash::FxHashSet<u64> = rustc_hash::FxHashSet::default();
+        for idx in p_ord {
+            let li = piece_loci[idx];
+            if cur_li != Some(li) {
+                cur_li = Some(li);
+                cur_cnt = 0;
+                fp_seen.clear();
+            }
+            if cur_cnt >= 64 {
+                continue;
+            }
+            let (s0, l0) = piece_seqs.spans[idx];
+            let bytes = &piece_seqs.data[s0 as usize..(s0 + l0) as usize];
+            let mut h: u64 = 0xcbf29ce484222325;
+            for &x in bytes {
+                h ^= u64::from(x);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            if !fp_seen.insert(h) {
+                continue;
+            }
+            cur_cnt += 1;
+            stats.pieces_emitted += 1;
+            writeln!(w, ">L{li}")?;
+            for chunk in bytes.chunks(60) {
+                w.write_all(chunk)?;
+                w.write_all(b"\n")?;
+            }
+        }
+        w.flush()?;
+    }
+
+
     let mut path_seqs: SeqList = SeqList::new();
     let mut path_loci: Vec<u32> = Vec::new();
     build_reference_paths_from_paf(
         catalog,
         &unrec_contigs,
-        &recs,
+        &strict_recs,
         p.keep_frac,
         p.min_block,
         p.min_path_len,
@@ -579,6 +663,7 @@ pub fn run_unrec_rescue(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guided::miniprot::parse_paf;
     use crate::guided::reference::RefLocus;
 
     #[test]

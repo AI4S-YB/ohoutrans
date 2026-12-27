@@ -278,6 +278,25 @@ pub struct ProjSeg {
     pub plus: bool, // query 前向是否与 locus 参考方向一致
 }
 
+/// 由首末 plus 投影切片外推 unitig 在参考 exonic 轴上的起止区间 [lo, hi)。
+/// 恢复 edge_ok 的前提「[lo, hi) 宽度约等于 unitig 长度」：精确 map_k 锚点只覆盖 query 内部锚点区段
+/// [q_min, q_max)，跨物种分歧时首末各有未锚定头尾（d_head、d_tail），不外推会让相邻样本重叠 unitig 的
+/// vl - uh 产生 (d_head_v + d_tail_u) 的正偏差，触发 vl >= uh - k - 6 下界误杀真实重叠边。
+/// 首端用首切片局部对角线往左外推、末端用末切片局部对角线往右外推，对跨 junction 桥接 unitig 不串外显子。
+fn extrapolate_u_proj(s_len: usize, own_slices: &[ProjSeg], ref_len: usize) -> Option<(i64, i64)> {
+    if own_slices.is_empty() || ref_len == 0 {
+        return None;
+    }
+    let first = &own_slices[0];
+    let last = &own_slices[own_slices.len() - 1];
+    let ref_max = ref_len as i64;
+    let lo_raw = first.l_lo as i64 - first.q_lo as i64;
+    let hi_raw = last.l_hi as i64 + (s_len as i64 - last.q_hi as i64);
+    let lo = lo_raw.clamp(0, ref_max - 1);
+    let hi = hi_raw.clamp(lo + 1, ref_max);
+    Some((lo, hi))
+}
+
 pub fn project_to_ref_map(
     ref_map: &FxHashMap<u64, (u32, bool)>,
     ref_len: usize,
@@ -746,12 +765,7 @@ fn assemble_locus_isoforms_v2(
             .filter(|x| x.plus && x.q_hi > x.q_lo)
             .collect();
         own_slices.sort_by_key(|x| x.q_lo);
-        if !own_slices.is_empty() {
-            let lo = own_slices[0].l_lo as i64;
-            let mut hi = own_slices[own_slices.len() - 1].l_hi as i64;
-            if hi <= lo {
-                hi = lo + 1;
-            }
+        if let Some((lo, hi)) = extrapolate_u_proj(s.len(), &own_slices, locus_seq.len()) {
             u_proj.push(Some((lo, hi)));
             u_refbp.push(union_plus_bp(&own_slices, locus_seq.len()) as u64);
         } else {
@@ -1116,6 +1130,60 @@ pub fn coverage_on_locus(locus_seq: &[u8], transcripts: &[&[u8]], map_k: usize) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn extrapolate_u_proj_recovers_divergent_tails() {
+        // 构造 600bp 参考，query 前 260bp 与参考一致、末 40bp 全突变（模拟跨物种分歧末端）
+        let mut rseq = Vec::with_capacity(600);
+        for i in 0..600 {
+            rseq.push(b"ACGT"[(i * 7 + i / 13) % 4]);
+        }
+        // 打散周期确保无重复 21-mer 歧义：用确定性伪随机序列
+        let mut x: u64 = 123456789;
+        for b in rseq.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = b"ACGT"[(x % 4) as usize];
+        }
+        let mut q = rseq[..300].to_vec();
+        for i in 260..300 {
+            q[i] = match q[i] {
+                b'A' => b'C',
+                _ => b'A',
+            };
+        }
+        let rmap = locus_self_exact_map(&rseq, 21);
+        let mut slices: Vec<ProjSeg> = project_to_ref_map(&rmap, rseq.len(), &q, 21)
+            .into_iter()
+            .filter(|x| x.plus)
+            .collect();
+        slices.sort_by_key(|x| x.q_lo);
+        assert!(!slices.is_empty());
+        let (_, raw_hi) = (slices[0].l_lo as i64, slices.last().unwrap().l_hi as i64);
+        let (lo, hi) = extrapolate_u_proj(q.len(), &slices, rseq.len()).unwrap();
+        assert!(lo <= 2, "lo={lo} 应接近 0");
+        assert!(hi >= 296 && hi <= 300, "外推 hi={hi} 应接近真实末端 300（未外推 raw_hi={raw_hi}）");
+    }
+
+    #[test]
+    fn extrapolate_u_proj_bridge_junction_safe() {
+        // 桥接 unitig：query[0..50] 对应 ref[150..200]（E1 尾），query[50..100] 对应 ref[1000..1050]（E2 头）
+        let mut slices = vec![
+            ProjSeg { q_lo: 0, q_hi: 50, l_lo: 150, l_hi: 200, plus: true },
+            ProjSeg { q_lo: 50, q_hi: 100, l_lo: 1000, l_hi: 1050, plus: true },
+        ];
+        slices.sort_by_key(|x| x.q_lo);
+        let (lo, hi) = extrapolate_u_proj(100, &slices, 1200).unwrap();
+        assert_eq!((lo, hi), (150, 1050));
+        // 手工留未锚定头尾：query[0..100] 实际对应 E1[140..150]+... 简化：首切片 q_lo=10、末切片 q_hi=90
+        let s2 = vec![
+            ProjSeg { q_lo: 10, q_hi: 50, l_lo: 160, l_hi: 200, plus: true },
+            ProjSeg { q_lo: 50, q_hi: 90, l_lo: 1000, l_hi: 1040, plus: true },
+        ];
+        let (lo2, hi2) = extrapolate_u_proj(100, &s2, 1200).unwrap();
+        assert_eq!((lo2, hi2), (150, 1050));
+    }
+
     use super::*;
 
     fn rand_dna(len: usize, mut st: u64) -> Vec<u8> {
