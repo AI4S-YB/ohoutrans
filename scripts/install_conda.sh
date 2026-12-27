@@ -126,13 +126,15 @@ else
     if [[ "$CN_MIRROR" -eq 1 ]]; then
         TMP_DIR="$(mktemp -d)"
         ENV_YML="$TMP_DIR/environment.cn.yml"
-        sed 's|^\([[:space:]]*-[[:space:]]*\)conda-forge[[:space:]]*$|\1https://mirrors.ustc.edu.cn/anaconda/cloud/conda-forge|' \
+        sed -e 's|^\([[:space:]]*-[[:space:]]*\)conda-forge[[:space:]]*$|\1https://mirrors.ustc.edu.cn/anaconda/cloud/conda-forge|' \
+            -e 's|^\([[:space:]]*-[[:space:]]*\)bioconda[[:space:]]*$|\1https://mirrors.ustc.edu.cn/anaconda/cloud/bioconda|' \
             "$PROJECT_ROOT/environment.yml" > "$ENV_YML"
-        if ! grep -q "mirrors.ustc.edu.cn" "$ENV_YML"; then
+        if ! grep -q "https://mirrors.ustc.edu.cn/anaconda/cloud/conda-forge" "$ENV_YML" \
+            || ! grep -q "https://mirrors.ustc.edu.cn/anaconda/cloud/bioconda" "$ENV_YML"; then
             echo "错误: 生成镜像版 environment yml 失败（environment.yml 格式可能已变动）。" >&2
             exit 1
         fi
-        echo "国内镜像模式: conda-forge → https://mirrors.ustc.edu.cn/anaconda/cloud/conda-forge"
+        echo "国内镜像模式: conda-forge / bioconda → 中科大 USTC 镜像（含 miniprot）"
     fi
 
     if "$CONDA_BIN" run -n "$ENV_NAME" rustc --version >/dev/null 2>&1; then

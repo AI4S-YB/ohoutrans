@@ -239,21 +239,11 @@ pub fn read_component_base_listing(p: &Path) -> Result<Vec<(u64, PathBuf)>, Comm
     Ok(out)
 }
 
-/// Trinity 主线全流程。返回最终 fasta 路径（`<outdir>.ohoutrans.fasta`）。
-pub fn run_ohoutrans(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
-    let outdir = absolutize(&args.output);
-    // --scratch: 中间产物（归一化目录/both.fa/mer_counts/inchworm/chrysalis/
-    // butterfly）与 checkpoint（.ok）全部落 `<scratch>/<output 目录名>/`,
-    // 最终 `<output>.ohoutrans.fasta` 与 gene_trans_map 拷回 --output 旁。
-    // checkpoint 随产物走: scratch 易失, 换 scratch 目录 = 全部重算。
-    // **默认化**: 不传 --scratch 时中间产物落 `${TMPDIR:-/tmp}/ohoutrans-
-    // <outdir 路径哈希>/`（哈希确定 → 同 --output 重跑续跑语义不变）;
-    // TMPDIR 不可写或空间不足（粗估: 压缩输入 ×6, 下限 4GB）时警告并回落
-    // 旧行为（中间产物直接放 --output）。显式 --scratch 不检查不回落。
+pub(crate) fn resolve_workdir(args: &OhoutransArgs, outdir: &Path) -> PathBuf {
     let workdir = match &args.scratch {
         Some(s) => absolutize(s).join(outdir.file_name().unwrap_or_default()),
         None => {
-            let cand = default_scratch_dir(&outdir);
+            let cand = default_scratch_dir(outdir);
             let need = input_files_bytes(args).saturating_mul(6).max(4u64 << 30);
             match check_default_scratch(&cand, need) {
                 Ok(()) => cand,
@@ -261,30 +251,39 @@ pub fn run_ohoutrans(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
                     eprintln!(
                         "WARNING: {msg}——中间产物回落到 --output 目录（可用 --scratch 显式指定跳过检查）"
                     );
-                    outdir.clone()
+                    outdir.to_path_buf()
                 }
             }
         }
     };
-    // scratch 模式下也建 outdir: 保证最终产物（outdir 的同级文件）父链存在,
-    // 与默认模式"outdir 必被创建"的行为对齐。
-    fs::create_dir_all(&outdir)?;
-    fs::create_dir_all(&workdir)?;
+    workdir
+}
 
+pub(crate) struct FrontEndContigs {
+    pub a: OhoutransArgs,
+    pub workdir: PathBuf,
+    pub outdir: PathBuf,
+    pub paired: bool,
+    pub ss: Option<String>,
+    pub k: usize,
+    pub weld_min_glue: u32,
+    pub target_fa: PathBuf,
+    pub round_dir: PathBuf,
+    pub chrysalis_dir: PathBuf,
+    pub iworm_fa: PathBuf,
+}
+
+pub(crate) fn run_contig_frontend(
+    args: &OhoutransArgs,
+    outdir: &Path,
+    workdir: &Path,
+) -> Result<FrontEndContigs, CommonError> {
+    fs::create_dir_all(outdir)?;
+    fs::create_dir_all(workdir)?;
     let paired = !args.left.is_empty();
     let ss = args.ss_lib_type.as_deref();
     let ds = ss.is_none();
     let mut a = args.clone();
-    // stitch 的 reads 快照（v1）: 归一化会稀释断点横跨 read（max_cov cap）,
-    // 缝合 pass 扫**原始** reads; no_normalize 时两者相同。
-    let stitch_reads: Vec<std::path::PathBuf> = args
-        .left
-        .iter()
-        .chain(&args.right)
-        .chain(&args.single)
-        .cloned()
-        .collect();
-    let stitch_seq_type = args.seq_type;
 
     // rayon 全局池按 --CPU 设一次（局部需不同线程数的入口——inchworm/
     // chrysalis GFF/RTT/quantify/butterfly 池——各自显式 scoped pool 覆盖;
@@ -462,7 +461,7 @@ pub fn run_ohoutrans(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
         eprintln!("==== multi-k 最终轮 {n_rounds}/{n_rounds}: K={k}（完整管线 + trusted 注入）====");
         d
     } else {
-        workdir.clone()
+        workdir.to_path_buf()
     };
     let chrysalis_dir = round_dir.join("chrysalis");
     fs::create_dir_all(&chrysalis_dir)?;
@@ -471,20 +470,59 @@ pub fn run_ohoutrans(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
     // trusted 注入在 kmer_load 的最终计数表上、prune_some_kmers 之前统一进行
     // （详见 run_count_and_inchworm 文档）。
     let iworm_fa = run_count_and_inchworm(&round_dir, &target_fa, k, ds, args, trusted.as_deref())?;
+    let ss_owned = args.ss_lib_type.clone();
+    Ok(FrontEndContigs {
+        a,
+        workdir: workdir.to_path_buf(),
+        outdir: outdir.to_path_buf(),
+        paired,
+        ss: ss_owned,
+        k,
+        weld_min_glue,
+        target_fa,
+        round_dir,
+        chrysalis_dir,
+        iworm_fa,
+    })
+}
+
+pub fn run_ohoutrans(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
+    if args.ref_path.is_some() {
+        return crate::guided::run_guided(args);
+    }
+    let outdir_abs = absolutize(&args.output);
+    let workdir = resolve_workdir(args, &outdir_abs);
+    // stitch 的 reads 快照（v1）: 归一化会稀释断点横跨 read（max_cov cap）,
+    // 缝合 pass 扫**原始** reads; no_normalize 时两者相同。
+    let stitch_reads: Vec<std::path::PathBuf> = args
+        .left
+        .iter()
+        .chain(&args.right)
+        .chain(&args.single)
+        .cloned()
+        .collect();
+    let stitch_seq_type = args.seq_type;
+    let fe = run_contig_frontend(args, &outdir_abs, &workdir)?;
+    let FrontEndContigs {
+        a,
+        outdir,
+        workdir,
+        paired,
+        ss,
+        k,
+        weld_min_glue,
+        target_fa,
+        round_dir,
+        chrysalis_dir,
+        iworm_fa,
+    } = fe;
+    let ss = ss.as_deref();
     // 命名镜像 L1576-1580: SS → inchworm.fa, 无 SS → inchworm.DS.fa。
     let iworm_name = if ss.is_some() {
         "inchworm.fa"
     } else {
         "inchworm.DS.fa"
     };
-    if fs::metadata(&iworm_fa).map(|m| m.len()).unwrap_or(0) == 0 {
-        // 原版 L1841-1843 NON_FATAL_EXCEPTION（稀疏数据）——这里直接报错,
-        // 由调用方决定是否容忍。
-        return Err(CommonError::Parse(format!(
-            "WARNING, no Inchworm output is detected at: {}",
-            iworm_fa.display()
-        )));
-    }
 
     // ---- 4.5 min100 过滤（Trinity:2068-2086: filter_iworm_by_min_length_or_cov.pl 100 10）----
     // 主线（phase-1）在 chrysalis 聚类前只保留 len>=100 || cov>=10 的 contig

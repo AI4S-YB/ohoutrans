@@ -30,6 +30,17 @@ pub enum PathEngine {
     RnaSpades,
 }
 
+/// 有参位点内解图引擎（`--guided-engine bin|graph`，仅 `--ref` 下生效）。
+///
+/// - `Bin`（当前默认）：原始 reads 分箱 → 位点内 IRKE contigs → 干净 unitig 流分解（参考主要做前置分箱）；
+/// - `Graph`：参考外显子/junction 骨架 k-mer 直接进局部位点图（作 `hint` 骨架节点并给注释外显子邻接加分），
+///   双证据加权 best-first 解图 + 样本见证切分（只输出样本见证碱基）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuidedEngine {
+    Bin,
+    Graph,
+}
+
 /// `--multi-k`（**Rust 版扩展**, rnaSPAdes 式多 k 迭代 + trusted contig 注入）。
 /// **缺省（无任何相关 flag）= Auto**（2026-08-30 转正为默认: 三数据集交叉验证
 /// 为净增益, 见 docs/opt-log.md「multi-k 转正为默认」）; `--no-multi-k` /
@@ -189,6 +200,43 @@ pub struct OhoutransArgs {
     /// 仅 PE 数据生效（单端 = SPAdes "no paired-end libraries" 跳过语义）;
     /// --recursive 下暂不生效（迷你管线未接线）。
     pub gap_close_spades: bool,
+    /// `--ref FASTA`：开启有参（参考引导）组装模式；None = 经典 de novo。
+    pub ref_path: Option<PathBuf>,
+    /// `--gff FILE`：参考基因组 GFF3/GTF 注释（仅 `--ref` 下有效；无 `--gff` 时 `--ref` 视为参考转录本/CDS FASTA）。
+    pub gff: Option<PathBuf>,
+    /// `--ref-gene-map TSV`：参考序列 ID → 基因 ID 两列映射（仅参考序列 FASTA 模式可选）。
+    pub ref_gene_map: Option<PathBuf>,
+    /// `--no-miniprot` 关闭 miniprot 第三通道（默认开启）。
+    pub miniprot: bool,
+    /// `--miniprot-bin`（默认 `"miniprot"` 查 PATH）。
+    pub miniprot_bin: String,
+    /// 用户是否显式传了 `--miniprot-bin`（显式给错路径需报错，PATH 找不到默认命令则 WARNING 跳过）。
+    pub miniprot_bin_explicit: bool,
+    pub miniprot_max_intron: i64,
+    pub miniprot_min_contig: usize,
+    pub miniprot_keep_frac: f64,
+    /// 未招募到任何位点的原始 reads 自行 de novo 并用 miniprot 拆解参考路径救援（默认开启，`--no-unrec-rescue` 关闭）。
+    pub unrec_rescue: bool,
+    /// 未招募 de novo unitig 进 miniprot 的最短长度（`--unrec-min-contig`，默认 120）。
+    pub unrec_min_contig: usize,
+    pub guided_seed_k: usize,
+    pub guided_min_anchors: usize,
+    pub guided_read_min_anchors: usize,
+    pub guided_min_margin: f64,
+    pub guided_cluster_tol: i64,
+    pub guided_protein_k: usize,
+    pub guided_local_k: usize,
+    pub guided_min_cov: u32,
+    pub guided_max_isoforms: usize,
+    pub guided_max_reads_per_locus: usize,
+    pub guided_contigs: Option<PathBuf>,
+    pub guided_include_novel: bool,
+    /// `--guided-engine bin|graph`（默认 `bin`）。
+    pub guided_engine: GuidedEngine,
+    /// `--guided-ref-weight`（graph 引擎参考先验权重 β，默认 1.0）。
+    pub guided_ref_weight: f64,
+    /// `--guided-witness-cov`（graph 引擎样本见证最低 read 计数，默认 2）。
+    pub guided_witness_cov: u32,
 }
 
 /// `--help` / `-h` 输出文本（与 README 同步维护; 覆盖主流程真实参数与默认值）。
@@ -247,6 +295,27 @@ pub fn help_text() -> String {
          \x20 --regroup-cov <0..1>       Family merge coverage threshold (default: 0.7;\n\
          \x20                            lower = more merging, fewer families)\n\
          \n\
+         Reference-guided assembly (pure anchor-guided, NOT bowtie genome-guided):\n\
+         \x20 --ref <FASTA>              Enable reference-guided mode (with --gff = genome; without = ref transcript/CDS FASTA)\n\
+         \x20 --gff <GFF3|GTF>           Reference annotation for genome mode (gz supported)\n\
+         \x20 --ref-gene-map <TSV>       Optional ref_seq_id<TAB>gene_id map (transcript FASTA mode only)\n\
+         \x20 --no-miniprot              Disable miniprot spliced/protein-block rescue (default ON; sole external tool)\n\
+         \x20 --miniprot-bin <PATH>      miniprot executable (default: miniprot in PATH; pin miniprot 0.18)\n\
+         \x20 --miniprot-max-intron <bp> miniprot -G max intron (default: 200000)\n\
+         \x20 --miniprot-min-contig <bp> Min unplaced contig length sent to miniprot (default: 300)\n\
+         \x20 --miniprot-keep-frac <F>    AS competition retention fraction 0..1 (default: 0.5)\n\
+         \x20 --guided-seed-k <k>        DNA anchor k-mer 15..=31 (default: 21)\n\
+         \x20 --guided-protein-k <k>     AA anchor k-mer 2..=12, 0=off (default: 5; pure Rust)\n\
+         \x20 --guided-local-k <k>       Per-locus local dBG k 15..=31 (default: 31)\n\
+         \x20 --guided-min-cov <N>       Per-locus local k-mer min count (default: 2; anchored contigs boosted)\n\
+         \x20 --guided-contigs <FASTA>   Skip de novo contig front-end, load given contigs\n\
+         \x20 --guided-engine <bin|graph>  Per-locus engine: bin (default, bin-first) | graph (ref scaffold in graph)\n\
+         \x20 --guided-ref-weight <F>   graph engine ref prior weight beta >=0 (default: 1.0; 0 = sample-only)\n\
+         \x20 --guided-witness-cov <N>  graph engine sample witness min read count (default: 2)\n\
+         \x20 --no-unrec-rescue        Disable de novo + miniprot rescue of unrecruited reads (default ON)\n\
+         \x20 --unrec-min-contig <bp>  Min unitig length from unrecruited reads sent to miniprot (default: 120, min: 60)\n\
+         \x20 (more --guided-* tuning flags documented in README; gene outputs <gene>_i1..)\n\
+         \n\
          Advanced (defaults recommended):\n\
          \x20 --path-engine <engine>     classic (default) | rnaspades | gtasm (requires --gt-weights;\n\
          \x20                            validated on single k=25; not for --recursive)\n\
@@ -265,7 +334,8 @@ pub fn help_text() -> String {
          Notes:\n\
          \x20 - Resume: rerun with the same --output (and same --scratch, if given); stages with .ok\n\
          \x20   markers are skipped. Use a fresh --output if inputs or upstream settings change.\n\
-         \x20 - Not supported: long reads, genome-guided/DNA assembly, bowtie/salmon flags\n\
+         \x20 - Not supported: long reads, DNA assembly, Trinity-style bowtie --genome_guided\n\
+         \x20   (use ohoutrans's own anchor-guided --ref mode instead), bowtie/salmon flags\n\
          \x20   (do NOT pass --no_bowtie or --no_salmon — unknown flags are errors).\n\
          \n\
          Miscellaneous:\n\
@@ -540,6 +610,47 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
     // --gap-close-spades（Rust 版扩展, 默认关）
     let gap_close_spades = cli.bool_flag("--gap-close-spades");
 
+    // ---- 有参（参考引导）组装参数 ----
+    let ref_path = cli.value_flag("--ref")?.map(PathBuf::from);
+    let gff = cli.value_flag("--gff")?.map(PathBuf::from);
+    let ref_gene_map = cli.value_flag("--ref-gene-map")?.map(PathBuf::from);
+    let mp_bin_opt = cli.value_flag("--miniprot-bin")?;
+    let miniprot_bin_explicit = mp_bin_opt.is_some();
+    let miniprot_bin = mp_bin_opt.unwrap_or_else(|| "miniprot".to_string());
+    let no_miniprot = cli.bool_flag("--no-miniprot");
+    let miniprot = !no_miniprot;
+    let miniprot_max_intron = cli.int_flag("--miniprot-max-intron", 200_000i64)?;
+    let miniprot_min_contig = cli.uint_flag("--miniprot-min-contig", 300usize)?;
+    let miniprot_keep_frac = cli.float_flag("--miniprot-keep-frac", 0.5f64)?;
+    let no_unrec_rescue = cli.bool_flag("--no-unrec-rescue");
+    let unrec_rescue = !no_unrec_rescue;
+    let unrec_min_contig = cli.uint_flag("--unrec-min-contig", 120usize)?;
+    let guided_seed_k = cli.uint_flag("--guided-seed-k", 21usize)?;
+    let guided_min_anchors = cli.uint_flag("--guided-min-anchors", 2usize)?;
+    let guided_read_min_anchors = cli.uint_flag("--guided-read-min-anchors", 3usize)?;
+    let guided_min_margin = cli.float_flag("--guided-min-margin", 2.0f64)?;
+    let guided_cluster_tol = cli.int_flag("--guided-cluster-tol", 200i64)?;
+    let guided_protein_k = cli.uint_flag("--guided-protein-k", 5usize)?;
+    let guided_local_k = cli.uint_flag("--guided-local-k", 31usize)?;
+    let guided_min_cov = cli.uint_flag("--guided-min-cov", 2u32)?;
+    let guided_max_isoforms = cli.uint_flag("--guided-max-isoforms", 10usize)?;
+    let guided_max_reads_per_locus = cli.uint_flag("--guided-max-reads-per-locus", 2_000_000usize)?;
+    let guided_contigs = cli.value_flag("--guided-contigs")?.map(PathBuf::from);
+    let guided_include_novel = cli.bool_flag("--guided-include-novel");
+    let ge_str = cli.value_flag("--guided-engine")?;
+    let guided_engine_explicit = ge_str.is_some();
+    let guided_engine = match ge_str.as_deref() {
+        None | Some("bin") => GuidedEngine::Bin,
+        Some("graph") => GuidedEngine::Graph,
+        Some(other) => {
+            return Err(CliError::usage(format!(
+                "Error, invalid --guided-engine value: {other} (must be bin or graph)"
+            )));
+        }
+    };
+    let guided_ref_weight = cli.float_flag("--guided-ref-weight", 1.0f64)?;
+    let guided_witness_cov = cli.uint_flag("--guided-witness-cov", 2u32)?;
+
     cli.finish()?;
 
     // ---- 校验（镜像原版 L1088-1130 / L969-985）----
@@ -693,7 +804,165 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
         )));
     }
 
+    // ---- 有参参数校验 ----
+    if ref_path.is_none() {
+        if gff.is_some() {
+            return Err(CliError::usage(
+                "Error, --gff 需与 --ref 一起使用（参考基因组模式）".to_string(),
+            ));
+        }
+        if ref_gene_map.is_some() {
+            return Err(CliError::usage(
+                "Error, --ref-gene-map 需与 --ref 一起使用".to_string(),
+            ));
+        }
+        let guided_flags = [
+            ("--miniprot-bin", miniprot_bin_explicit),
+            ("--no-miniprot", no_miniprot),
+            ("--miniprot-max-intron", cli.was_given("--miniprot-max-intron")),
+            ("--miniprot-min-contig", cli.was_given("--miniprot-min-contig")),
+            ("--miniprot-keep-frac", cli.was_given("--miniprot-keep-frac")),
+            ("--guided-seed-k", cli.was_given("--guided-seed-k")),
+            ("--guided-min-anchors", cli.was_given("--guided-min-anchors")),
+            ("--guided-read-min-anchors", cli.was_given("--guided-read-min-anchors")),
+            ("--guided-min-margin", cli.was_given("--guided-min-margin")),
+            ("--guided-cluster-tol", cli.was_given("--guided-cluster-tol")),
+            ("--guided-protein-k", cli.was_given("--guided-protein-k")),
+            ("--guided-local-k", cli.was_given("--guided-local-k")),
+            ("--guided-min-cov", cli.was_given("--guided-min-cov")),
+            ("--guided-max-isoforms", cli.was_given("--guided-max-isoforms")),
+            ("--guided-max-reads-per-locus", cli.was_given("--guided-max-reads-per-locus")),
+            ("--guided-contigs", cli.was_given("--guided-contigs")),
+            ("--guided-include-novel", cli.was_given("--guided-include-novel")),
+            ("--guided-engine", guided_engine_explicit),
+            ("--guided-ref-weight", cli.was_given("--guided-ref-weight")),
+            ("--guided-witness-cov", cli.was_given("--guided-witness-cov")),
+            ("--no-unrec-rescue", no_unrec_rescue),
+            ("--unrec-min-contig", cli.was_given("--unrec-min-contig")),
+        ];
+        let given_names: Vec<&str> = guided_flags
+            .iter()
+            .filter(|(_, given)| *given)
+            .map(|(name, _)| *name)
+            .collect();
+        if !given_names.is_empty() {
+            eprintln!(
+                "WARNING: 以下参数仅在 --ref 有参模式下生效，本次经典 de novo 忽略: {}",
+                given_names.join(", ")
+            );
+        }
+    } else {
+        if ref_gene_map.is_some() && gff.is_some() {
+            return Err(CliError::usage(
+                "Error, --ref-gene-map 仅用于参考转录本/CDS FASTA 模式（--ref 不带 --gff）".to_string(),
+            ));
+        }
+        if recursive {
+            return Err(CliError::usage(
+                "Error, --ref 有参模式与 --recursive 互斥（有参模式本身已按参考位点分箱）".to_string(),
+            ));
+        }
+        if path_engine != PathEngine::Classic {
+            return Err(CliError::usage(
+                "Error, --ref 有参模式与 --path-engine gtasm/rnaspades 暂不支持组合".to_string(),
+            ));
+        }
+        if cli.was_given("--gap-close-spades") || cli.was_given("--graph-clean-rnaspades") || cli.was_given("--stitch") {
+            eprintln!("WARNING: --gap-close-spades / --graph-clean-rnaspades / --stitch 在 --ref 有参模式下不生效，忽略");
+        }
+        if !(15..=31).contains(&guided_seed_k) {
+            return Err(CliError::usage(format!(
+                "Error, invalid --guided-seed-k {guided_seed_k} (must be 15..=31)"
+            )));
+        }
+        if guided_min_anchors < 1 || guided_read_min_anchors < 1 {
+            return Err(CliError::usage(
+                "Error, --guided-min-anchors and --guided-read-min-anchors must be >= 1".to_string(),
+            ));
+        }
+        if !guided_min_margin.is_finite() || guided_min_margin <= 0.0 {
+            return Err(CliError::usage(
+                "Error, --guided-min-margin must be > 0".to_string(),
+            ));
+        }
+        if guided_cluster_tol < 0 {
+            return Err(CliError::usage(
+                "Error, --guided-cluster-tol must be >= 0".to_string(),
+            ));
+        }
+        if guided_protein_k != 0 && !(2..=12).contains(&guided_protein_k) {
+            return Err(CliError::usage(
+                "Error, --guided-protein-k must be 0 (off) or 2..=12".to_string(),
+            ));
+        }
+        if !(15..=31).contains(&guided_local_k) {
+            return Err(CliError::usage(format!(
+                "Error, invalid --guided-local-k {guided_local_k} (must be 15..=31)"
+            )));
+        }
+        if guided_min_cov < 1 || guided_max_isoforms < 1 || guided_max_reads_per_locus < 1 {
+            return Err(CliError::usage(
+                "Error, --guided-min-cov / --guided-max-isoforms / --guided-max-reads-per-locus must be >= 1".to_string(),
+            ));
+        }
+        if miniprot_max_intron < 1_000 {
+            return Err(CliError::usage(
+                "Error, --miniprot-max-intron must be >= 1000".to_string(),
+            ));
+        }
+        if unrec_min_contig < 60 {
+            return Err(CliError::usage(
+                "Error, --unrec-min-contig must be >= 60".to_string(),
+            ));
+        }
+        if miniprot_min_contig < 30 {
+            return Err(CliError::usage(
+                "Error, --miniprot-min-contig must be >= 30".to_string(),
+            ));
+        }
+        if !guided_ref_weight.is_finite() || guided_ref_weight < 0.0 {
+            return Err(CliError::usage("Error, --guided-ref-weight must be >= 0".to_string()));
+        }
+        if guided_witness_cov < 1 {
+            return Err(CliError::usage("Error, --guided-witness-cov must be >= 1".to_string()));
+        }
+        if !miniprot_keep_frac.is_finite() || !(0.0..=1.0).contains(&miniprot_keep_frac) {
+            return Err(CliError::usage(
+                "Error, --miniprot-keep-frac must be in 0..=1".to_string(),
+            ));
+        }
+    }
+    let gap_close_spades = if ref_path.is_some() { false } else { gap_close_spades };
+    let graph_clean_rnaspades = if ref_path.is_some() { false } else { graph_clean_rnaspades };
+    let stitch = if ref_path.is_some() { false } else { stitch };
+
     Ok(OhoutransArgs {
+        ref_path,
+        gff,
+        ref_gene_map,
+        miniprot,
+        miniprot_bin,
+        miniprot_bin_explicit,
+        miniprot_max_intron,
+        miniprot_min_contig,
+        miniprot_keep_frac,
+        unrec_rescue,
+        unrec_min_contig,
+        guided_seed_k,
+        guided_min_anchors,
+        guided_read_min_anchors,
+        guided_min_margin,
+        guided_cluster_tol,
+        guided_protein_k,
+        guided_local_k,
+        guided_min_cov,
+        guided_max_isoforms,
+        guided_max_reads_per_locus,
+        guided_contigs,
+        guided_include_novel,
+        guided_engine,
+        guided_ref_weight,
+        guided_witness_cov,
         seq_type,
         left,
         right,

@@ -9,6 +9,7 @@ pub mod args;
 pub mod butterfly_pool;
 pub mod checkpoint;
 pub mod frag_merge;
+pub mod guided;
 pub mod gt_support;
 pub mod harvest;
 pub mod multik;
@@ -18,4 +19,4 @@ pub mod recursive;
 pub mod regroup;
 pub mod stitch;
 
-pub use args::{parse_args, MultiK, PathEngine, SeqType, OhoutransArgs};
+pub use args::{parse_args, GuidedEngine, MultiK, OhoutransArgs, PathEngine, SeqType};
