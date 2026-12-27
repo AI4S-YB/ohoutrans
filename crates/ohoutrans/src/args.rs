@@ -319,24 +319,33 @@ pub fn help_text() -> String {
          \x20 --miniprot-max-intron <bp> miniprot -G max intron (default: 200000)\n\
          \x20 --miniprot-min-contig <bp> Min unplaced contig length sent to miniprot (default: 300)\n\
          \x20 --miniprot-keep-frac <F>    AS competition retention fraction 0..1 (default: 0.5)\n\
-         \x20 --guided-seed-k <k>        DNA anchor k-mer 15..=31 (default: 21)\n\
-         \x20 --guided-protein-k <k>     AA anchor k-mer 2..=12, 0=off (default: 5; pure Rust)\n\
-         \x20 --guided-local-k <k>       Per-locus local dBG k 15..=31 (default: 31)\n\
-         \x20 --guided-min-cov <N>       Per-locus local k-mer min count (default: 2; anchored contigs boosted)\n\
-         \x20 --guided-contigs <FASTA>   Skip de novo contig front-end, load given contigs\n\
-         \x20 --guided-engine <bin|graph>  Per-locus engine: bin (default, bin-first) | graph (ref scaffold in graph)\n\
+         \x20 --guided-seed-k <k>       DNA anchor k-mer 15..=31 (default: 21)\n\
+         \x20 --guided-min-anchors <N>  Min contig DNA anchors to place (default: 2, >=1)\n\
+         \x20 --guided-read-min-anchors <N>  Min read DNA votes to recruit (default: 3, >=1)\n\
+         \x20 --guided-min-margin <F>   Locus vote margin over runner-up (default: 2.0, >0)\n\
+         \x20 --guided-cluster-tol <bp> Diagonal cluster tolerance (default: 200, >=0)\n\
+         \x20 --guided-protein-k <k>    AA anchor k-mer 2..=12, 0=off (default: 5; pure Rust)\n\
+         \x20 --guided-local-k <k>      Per-locus local dBG k 15..=31 (default: 31)\n\
+         \x20 --guided-min-cov <N>      Per-locus local k-mer min count (default: 2, >=1)\n\
+         \x20 --guided-max-isoforms <N> Max isoforms emitted per locus (default: 10, >=1)\n\
+         \x20 --guided-max-reads-per-locus <N>  Per-locus recruited seq cap (default: 2000000)\n\
+         \x20 --guided-contigs <FASTA>  Skip de novo contig front-end, load given contigs\n\
+         \x20 --guided-include-novel    Merge unplaced novel contigs (novg*) into main FASTA\n\
+         \x20                           (default OFF: written only to *.ohoutrans.novel.fa)\n\
+         \x20 --guided-engine <bin|graph>  Per-locus engine: bin (default) | graph (ref scaffold)\n\
          \x20 --guided-ref-weight <F>   graph engine ref prior weight beta >=0 (default: 1.0; 0 = sample-only)\n\
          \x20 --guided-witness-cov <N>  graph engine sample witness min read count (default: 2)\n\
-         \x20 --no-unrec-rescue        Disable de novo + miniprot rescue of unrecruited reads (default ON)\n\
-         \x20 --unrec-min-contig <bp>  Min unitig length from unrecruited reads sent to miniprot (default: 120, min: 60)\n\
-         \x20 --contig-recruit <MODE>  Sample-contig-mediated recruitment: auto (default) | on | off\n\
-         \x20 --no-contig-recruit      Shortcut for --contig-recruit off\n\
-         \x20 --contig-recruit-min-anchors <N>  Min sample-contig k-mer votes to recruit read to locus (default: 8, >=2)\n\
-         \x20 (more --guided-* tuning flags documented in README; gene outputs <gene>_i1..)\n\
+         \x20 --no-unrec-rescue         Disable unrecruited-read de novo + miniprot rescue (default ON)\n\
+         \x20 --unrec-min-contig <bp>   Min unitig from unrecruited reads to miniprot (default: 120, >=60)\n\
+         \x20 --contig-recruit <MODE>   Sample-contig-mediated recruitment: auto (default) | on | off\n\
+         \x20 --no-contig-recruit       Shortcut for --contig-recruit off (conflicts with --contig-recruit)\n\
+         \x20 --contig-recruit-min-anchors <N>  Min contig k-mer votes to recruit (default: 8, >=2)\n\
+         \x20 (tx names <gene_id>_i1..; gene_id from GFF gene ID, or ref acc / --ref-gene-map)\n\
          \n\
          Advanced (defaults recommended):\n\
          \x20 --path-engine <engine>     classic (default) | rnaspades | gtasm (requires --gt-weights;\n\
          \x20                            validated on single k=25; not for --recursive)\n\
+         \x20 --gt-weights <FILE>        GTW1 weights file for --path-engine gtasm\n\
          \x20 --recursive                Partitioned re-assembly (single-k only; cannot combine\n\
          \x20                            with --multi-k or non-classic --path-engine)\n\
          \x20 --gap-close-spades         PE-only gap closing pass (default: off)\n\
@@ -348,6 +357,8 @@ pub fn help_text() -> String {
          \x20 sample.ohoutrans.fasta                   Full transcript set, all isoforms (quantification)\n\
          \x20 sample.ohoutrans.family_map              TSV: family_id <TAB> transcript_name\n\
          \x20 sample.ohoutrans.fasta.gene_trans_map    TSV: gene_id <TAB> transcript_name\n\
+         \x20 (with --ref also writes sample.ohoutrans.gene_manifest.tsv [status: full >=90% exonic\n\
+         \x20  coverage / partial / missing], sample.ohoutrans.placements.tsv, sample.ohoutrans.novel.fa)\n\
          \n\
          Notes:\n\
          \x20 - Resume: rerun with the same --output (and same --scratch, if given); stages with .ok\n\
