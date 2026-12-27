@@ -310,7 +310,7 @@ pub fn help_text() -> String {
          \x20 --regroup-cov <0..1>       Family merge coverage threshold (default: 0.7;\n\
          \x20                            lower = more merging, fewer families)\n\
          \n\
-         Reference-guided assembly (pure anchor-guided, NOT bowtie genome-guided):\n\
+         Reference-guided assembly (--ref, RECOMMENDED when a reference is available; NOT bowtie genome-guided):\n\
          \x20 --ref <FASTA>              Enable reference-guided mode (with --gff = genome; without = ref transcript/CDS FASTA)\n\
          \x20 --gff <GFF3|GTF>           Reference annotation for genome mode (gz supported)\n\
          \x20 --ref-gene-map <TSV>       Optional ref_seq_id<TAB>gene_id map (transcript FASTA mode only)\n\

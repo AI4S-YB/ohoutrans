@@ -2,9 +2,9 @@
 
 **[English](README_English.md)** | 中文
 
-ohoutrans 是一个用 Rust 独立实现的短读长 RNA-seq **转录组组装器**，支持两种用法：
-- **经典 de novo（默认）**：一个二进制跑完归一化、多 k 组装与去冗余，**零外部依赖**；同时给出全量转录本集和「每个基因家族一条代表」的去冗余集。
-- **参考引导有参（`--ref`）**：不用 bowtie 比对基因组，而是用「锚点定位 + reads 招募 + 局部位点组装 + 未招募救援」组装带基因归属的多异构体转录本。唯一可选外部工具是 `miniprot`（Conda 环境已自带）。
+ohoutrans 是一个用 Rust 独立实现的短读长 RNA-seq **转录组组装器**，支持两种模式（**有参考时推荐优先用 `--ref` 有参模式**）：
+- **参考引导有参（`--ref`，推荐模式）**：只要你有本种或同属近缘参考（参考基因组+GFF3/GTF，或近缘转录本/CDS FASTA），优先选它。不用 bowtie 比对基因组，而是用「锚点定位 + reads 招募 + 局部位点组装 + 未招募救援」产出**带参考基因归属**的多异构体转录本；本种/近缘参考下表达蛋白精确复现和 BUSCO 保守基因完整度都优于纯无参。唯一可选外部工具是 `miniprot`（Conda 环境已自带）。
+- **经典 de novo（无参备选，零外部依赖）**：不传 `--ref` 时的默认运行方式。适合**没有合适参考**、或参考分歧大到**跨属远缘**（跨物种招募损失可能超过无参）的场景，也可作为有参的补充对照。一个二进制跑完归一化、多 k 组装与去冗余。
 
 仓库地址：https://github.com/shengxinzhuan/ohoutrans
 
@@ -45,23 +45,11 @@ cargo build --release --bin ohoutrans
 
 ---
 
-## 二、默认用法
+## 二、默认用法（有参考时优先用 `--ref`）
 
-### 1. 经典 de novo
+### 1. 推荐模式：参考引导有参（`--ref`）
 
-双端（最常见）：
-
-```bash
-ohoutrans --seqType fq --left R1.fq.gz --right R2.fq.gz \
-  --CPU 16 --max_memory 32G --scratch /path/to/bigdisk/scratch \
-  --output /path/to/results/sample
-```
-
-- 单端：`--seqType fq --single SE.fq.gz`（与 `--left/--right` 二选一，不能混用）。
-- 多样本分文件：逗号分隔，如 `--left A_R1.fq.gz,B_R1.fq.gz --right A_R2.fq.gz,B_R2.fq.gz`（顺序一一对应）。
-- 链特异文库：加 `--SS_lib_type FR` 或 `RF`（单端用 `F` 或 `R`）；默认不设为非链特异。FASTA 输入写 `--seqType fa`（`.gz` 自动识别）。
-
-### 2. 参考引导有参模式（`--ref`）
+> **为什么推荐**：有本种或同属近缘参考时，`--ref` 用默认参数就能拿到比纯无参更高的表达蛋白精确复现和更低的 BUSCO 缺失（完整 BUSCO 87.6%–89.5% vs 无参 86.1%），并直接给出参考 `gene_id` 归属、两列 `gene_trans_map` 和每基因 `full`/`partial`/`missing` 清单。推荐优先使用 `--no-regroup` 保留每个参考基因下的全部样本 isoform（下面命令已带，想去掉家族去冗余以外的差异可自行去掉）。
 
 默认走 `--guided-engine bin`：三通道定位 contig（DNA 唯一锚点、纯 Rust 蛋白锚点、miniprot `cs` 块）→ 原始 reads 投票招募进基因分箱（含样本 contig 中介投票 `auto`）→ 位点内 IRKE 延伸干净 contig + unitig 图多异构体组装 → 未招募 reads 自行 de novo 并双轨 miniprot 救援。**输出碱基 100% 来自样本，不填参考序列碱基。**
 
@@ -87,6 +75,20 @@ ohoutrans --seqType fq --left R1.fq.gz --right R2.fq.gz \
 
 关于 `miniprot`：默认在 PATH 中查找并用于第三通道定位和未招募救援。PATH 找不到时只打印 `WARNING` 并自动跳过这两部分（DNA 和纯 Rust 蛋白通道照常跑，不中断）；显式传了 `--miniprot-bin` 但路径不存在才会报错。
 
+### 2. 无参备选：经典 de novo
+
+双端（最常见）：
+
+```bash
+ohoutrans --seqType fq --left R1.fq.gz --right R2.fq.gz \
+  --CPU 16 --max_memory 32G --scratch /path/to/bigdisk/scratch \
+  --output /path/to/results/sample
+```
+
+- 单端：`--seqType fq --single SE.fq.gz`（与 `--left/--right` 二选一，不能混用）。
+- 多样本分文件：逗号分隔，如 `--left A_R1.fq.gz,B_R1.fq.gz --right A_R2.fq.gz,B_R2.fq.gz`（顺序一一对应）。
+- 链特异文库：加 `--SS_lib_type FR` 或 `RF`（单端用 `F` 或 `R`）；默认不设为非链特异。FASTA 输入写 `--seqType fa`（`.gz` 自动识别）。
+
 ### 3. 输出文件（位于 `--output` 的同级目录）
 
 假设 `--output /data/sample`，结果写在 `/data/` 下、以 `sample.` 开头（`/data/sample/` 目录本身放运行侧文件，主要结果不在里面）：
@@ -104,7 +106,26 @@ ohoutrans --seqType fq --left R1.fq.gz --right R2.fq.gz \
   - `placements.tsv`：contig 片段定位到哪个基因、链向、坐标区间与定位通道来源。
   - `novel.fa`：未定位到参考基因且长度 ≥ `--min_contig_length` 的 de novo contig（`novg000001`……）。**默认不进主 fasta**；加 `--guided-include-novel` 才以 `novg*` 基因名并入主 fasta 和 `gene_trans_map`。
 
-### 4. 断点续跑与必避的坑
+### 4. BUSCO 完整性对比（每基因最长转录本）
+
+全部按同一规则取每个基因最长的一条转录本（`ohoutrans` 按 `gene_trans_map` 的 `gene_id` 分组；StringTie 按其 GTF `gene_id` 分组），用 **BUSCO 6.1.0 `-m transcriptome`**（默认 Metaeuk + HMMER）、离线 **`embryophyta_odb10`**（`n=1,614`）评估。有参各臂均为默认 `--guided-engine bin`、默认 `auto` 招募与默认开启救援：
+
+| 组装来源（同一目标样本） | 最长转录本数 | N50 (bp) | C（完整） | S（单拷贝） | D（重复） | F（片段） | M（缺失） |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 无参 de novo（经典默认多 k） | 62,394 | 1,580 | 86.1% | 84.1% | 2.0% | 7.6% | 6.3% |
+| **有参·本种参考（`--ref`）** | 23,375 | 1,948 | **88.7%** | **86.7%** | 1.9% | 6.8% | 4.5% |
+| **有参·近缘种参考 A（`--ref`）** | 22,521 | 1,936 | **89.5%** | **87.2%** | 2.2% | 6.5% | **4.0%** |
+| **有参·近缘种参考 B（`--ref`）** | 21,400 | 1,945 | **87.6%** | **85.4%** | 2.2% | 6.8% | 5.6% |
+| 有参·跨属外类群参考 C（`--ref`） | 19,243 | 1,829 | 77.3% | 75.7% | 1.6% | 7.2% | **15.4%** |
+| HISAT2+StringTie（本种基因组比对组装，对照） | 22,792 | 2,103 | **95.4%** | 93.1% | 2.3% | 3.2% | **1.4%** |
+| 本种 EviAnn 官方注释（参照上界） | 35,658 | 1,914 | **95.5%** | 93.1% | 2.4% | 1.9% | 2.6% |
+
+读表要点：
+- **本种与同属近缘 `--ref` 优于无参**：完整度 `C` 87.6%–89.5% vs 无参 86.1%，缺失 `M` 从 101 个降到 65–90 个，且重复 `D` 都很低（1.9%–2.2%）。
+- **跨属远缘参考慎用**：跨属外类群参考 `C` 掉到 77.3%（`M` 15.4%），明显低于无参——参考分歧远到跨属时建议以无参为主、或把 `--ref` 结果作补充。
+- **互补性强**：无参与本种有参各自独有 110 和 151 个完整 BUSCO，**完整集并集达 95.5%（追平官方注释参照）**；HISAT2+StringTie 靠直接比对目标基因组拼接拿到 95.4%。完整整数计数、互补分析与原因解读见 [`docs/guided-benchmark.md`](docs/guided-benchmark.md) 第十节。
+
+### 5. 断点续跑与必避的坑
 
 - **断点续跑**：用**同一个 `--output`**（若指定过 `--scratch` 也用同一个）重跑同一命令，已完成的 `.ok` 阶段直接跳过。`.ok` **不核对参数是否改变**——换了输入或上游参数要换 `--output` 或先删掉旧断点/中间目录（有参切换 `--ref`/`--gff` 有防串保护；有参重算救援或局部组装会自动复用前置定位与 `bins/`）。
 - **`--scratch` 尽量显式给大硬盘目录**：默认在 `${TMPDIR:-/tmp}` 下按输出路径哈希建目录。如果 `/tmp` 是 tmpfs（内存盘），几十 GB 中间文件直接吃内存导致 OOM；显式指定 `--scratch` 后程序不再做空间预检也不自动换目录。
@@ -116,6 +137,8 @@ ohoutrans --seqType fq --left R1.fq.gz --right R2.fq.gz \
 ---
 
 ## 三、若干推荐参数
+
+**模式选择建议**：有本种或同属近缘参考时优先 `--ref` 推荐模式（参考越近收益越大，本种/近缘最稳）；只有无参需求、没有参考，或跨属远缘参考时选无参 de novo。
 
 原则：**默认值就是调好后的推荐起点**，下面的表只在你有特定需求时才需要改。全部参数（含高级调优项）以 `ohoutrans --help` 为准。
 

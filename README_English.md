@@ -2,9 +2,9 @@
 
 English | **[中文](README.md)**
 
-**ohoutrans** is an independent, Rust-native short-read RNA-seq **transcriptome assembler** with two modes:
-- **Classic de novo (default)**: one binary runs normalization, multi-k assembly, and de-redundancy with **zero external dependencies** — producing both the full transcript set and a "one representative per gene family" set.
-- **Reference-guided (`--ref`)**: instead of aligning reads to a genome with bowtie, it places contigs via anchors, recruits reads, assembles locally per locus, and rescues unrecruited reads into gene-assigned multi-isoform transcripts. Its only optional external tool is `miniprot` (bundled in the Conda environment).
+**ohoutrans** is an independent, Rust-native short-read RNA-seq **transcriptome assembler** with two modes (**we recommend `--ref` guided mode whenever you have a suitable reference**):
+- **Reference-guided (`--ref`, recommended)**: if you have a conspecific or close-relative reference genome + GFF3/GTF (or close-relative transcript/CDS FASTA), prefer this mode. Instead of aligning reads to a genome with bowtie, it uses anchor placement, read recruitment, per-locus assembly, and unrecruited-read rescue to produce gene-assigned multi-isoform transcripts — beating reference-free de novo on exact protein recovery and BUSCO completeness with conspecific/close references. Its only optional external tool is `miniprot` (bundled in the Conda environment).
+- **Classic de novo (reference-free alternative, zero dependencies)**: the default behavior when `--ref` is not passed. Best when you have **no suitable reference**, when your only reference is **cross-genus/distantly diverged** (where cross-species binning losses can exceed de novo), or as a complement to `--ref` output. Runs normalization, multi-k assembly, and de-redundancy in one binary.
 
 Repository: https://github.com/shengxinzhuan/ohoutrans
 
@@ -45,23 +45,11 @@ To distribute as an archive, run `bash scripts/release.sh` and copy the resultin
 
 ---
 
-## 2. Default Usage
+## 2. Default Usage (prefer `--ref` when a reference is available)
 
-### 2.1 Classic de novo
+### 2.1 Recommended mode: reference-guided (`--ref`)
 
-Paired-end (most common):
-
-```bash
-ohoutrans --seqType fq --left R1.fq.gz --right R2.fq.gz \
-  --CPU 16 --max_memory 32G --scratch /path/to/bigdisk/scratch \
-  --output /path/to/results/sample
-```
-
-- Single-end: `--seqType fq --single SE.fq.gz` (mutually exclusive with `--left/--right`).
-- Multiple FASTQ files: comma-separate with matching order, e.g. `--left A_R1.fq.gz,B_R1.fq.gz --right A_R2.fq.gz,B_R2.fq.gz`.
-- Stranded libraries: add `--SS_lib_type FR` or `RF` (`F` or `R` for single-end); unset means unstranded. For FASTA input use `--seqType fa` (`.gz` auto-detected).
-
-### 2.2 Reference-guided mode (`--ref`)
+> **Why it is recommended**: with a conspecific or close-relative reference, default `--ref` achieves higher exact protein recovery and lower BUSCO missing rates than reference-free de novo (87.6%–89.5% vs 86.1% complete BUSCOs), and directly assigns every transcript to a reference `gene_id` with a two-column `gene_trans_map` and `full`/`partial`/`missing` manifest. Adding `--no-regroup` (included below) is handy when you want the unmerged per-reference-gene isoform set; omit it if you also want family de-redundancy.
 
 By default (`--guided-engine bin`), ohoutrans runs: three-channel contig placement (DNA locus-unique anchors, pure-Rust protein anchors, miniprot `cs` blocks) → raw-read vote binning (including sample-contig-mediated votes in `auto`) → per-locus IRKE clean-contig extension + unitig-graph multi-isoform assembly → de novo + two-track miniprot rescue of unrecruited reads. **Every output base comes from the sample; reference bases are never emitted.**
 
@@ -87,6 +75,20 @@ ohoutrans --seqType fq --left R1.fq.gz --right R2.fq.gz \
 
 About `miniprot`: by default ohoutrans looks for `miniprot` in PATH for the third placement channel and unrecruited rescue. If not found in PATH, it prints a `WARNING` and skips both (DNA and pure-Rust protein anchor channels still run — no crash). An invalid path passed explicitly via `--miniprot-bin` is an error.
 
+### 2.2 Reference-free alternative: classic de novo
+
+Paired-end (most common):
+
+```bash
+ohoutrans --seqType fq --left R1.fq.gz --right R2.fq.gz \
+  --CPU 16 --max_memory 32G --scratch /path/to/bigdisk/scratch \
+  --output /path/to/results/sample
+```
+
+- Single-end: `--seqType fq --single SE.fq.gz` (mutually exclusive with `--left/--right`).
+- Multiple FASTQ files: comma-separate with matching order, e.g. `--left A_R1.fq.gz,B_R1.fq.gz --right A_R2.fq.gz,B_R2.fq.gz`.
+- Stranded libraries: add `--SS_lib_type FR` or `RF` (`F` or `R` for single-end); unset means unstranded. For FASTA input use `--seqType fa` (`.gz` auto-detected).
+
 ### 2.3 Output files (in the parent directory of `--output`)
 
 With `--output /data/sample`, results are written in `/data/` prefixed with `sample.` (a `/data/sample/` directory also exists for run files — main outputs are NOT inside it):
@@ -104,7 +106,26 @@ With `--output /data/sample`, results are written in `/data/` prefixed with `sam
   - `placements.tsv`: which gene each contig segment placed to, strand, coordinate intervals, and placement channel source.
   - `novel.fa`: de novo contigs not placed to any reference locus and ≥ `--min_contig_length` (`novg000001`, …). **Kept out of the main FASTA by default**; add `--guided-include-novel` to merge them into the main FASTA and `gene_trans_map` under `novg*` gene IDs.
 
-### 2.4 Resume and common pitfalls
+### 2.4 BUSCO completeness benchmark (longest transcript per gene)
+
+Every arm is reduced to the **longest transcript per gene** by the same rule (`ohoutrans` arms grouped by `gene_id` from `gene_trans_map`; StringTie grouped by `gene_id` from its GTF with `gffread -w` sequences) and evaluated with **BUSCO 6.1.0 `-m transcriptome`** (default Metaeuk + HMMER) on offline **`embryophyta_odb10`** (`n=1,614`). All guided arms run default `--guided-engine bin`, default `auto` recruitment, and default rescue ON:
+
+| Assembly source (same target sample) | Longest transcripts (genes) | N50 (bp) | C (complete) | S (single-copy) | D (duplicated) | F (fragmented) | M (missing) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Reference-free de novo (default multi-k) | 62,394 | 1,580 | 86.1% | 84.1% | 2.0% | 7.6% | 6.3% |
+| **Guided, conspecific reference (`--ref`)** | 23,375 | 1,948 | **88.7%** | **86.7%** | 1.9% | 6.8% | 4.5% |
+| **Guided, close-relative reference A (`--ref`)** | 22,521 | 1,936 | **89.5%** | **87.2%** | 2.2% | 6.5% | **4.0%** |
+| **Guided, close-relative reference B (`--ref`)** | 21,400 | 1,945 | **87.6%** | **85.4%** | 2.2% | 6.8% | 5.6% |
+| Guided, cross-genus outgroup reference C (`--ref`) | 19,243 | 1,829 | 77.3% | 75.7% | 1.6% | 7.2% | **15.4%** |
+| HISAT2+StringTie (splice-aware alignment to target genome, baseline) | 22,792 | 2,103 | **95.4%** | 93.1% | 2.3% | 3.2% | **1.4%** |
+| Conspecific official EviAnn annotation (reference ceiling) | 35,658 | 1,914 | **95.5%** | 93.1% | 2.4% | 1.9% | 2.6% |
+
+Key takeaways:
+- **Conspecific and close-relative `--ref` beat de novo**: `C` is 87.6%–89.5% vs 86.1% for de novo, cutting missing BUSCOs from 101 down to 65–90 while keeping duplication `D` low (1.9%–2.2%).
+- **Be careful with distantly diverged cross-genus references**: the cross-genus reference drops to `C` 77.3% (`M` 15.4%), well below de novo. When the reference is that distant, run reference-free de novo as the main assembly or use `--ref` only as a complement.
+- **Strong complementarity**: de novo and conspecific `--ref` uniquely recover 110 and 151 complete BUSCOs respectively, and their **union of complete BUSCOs reaches 95.5% (matching the official annotation reference)**. HISAT2+StringTie reaches 95.4% thanks to direct splice-aware alignment to the target genome. Exact integer counts, overlap analysis, and interpretation are in section 10 of [`docs/guided-benchmark.md`](docs/guided-benchmark.md).
+
+### 2.5 Resume and common pitfalls
 
 - **Resume**: re-run the same command with the **same `--output`** (and **same `--scratch`** if you set one). Completed stages with `.ok` markers are skipped. `.ok` markers **do not check parameter changes** — use a fresh `--output` or remove stale checkpoints/intermediates when changing inputs or upstream settings (guided mode guards against mixing different `--ref`/`--gff`; recomputing rescue or local assembly reuses upstream placement and `bins/`).
 - **Prefer an explicit `--scratch` on a real disk**: by default intermediates go under `${TMPDIR:-/tmp}` in a hash-named directory. If `/tmp` is tmpfs (RAM-backed), tens of GB of intermediates can trigger OOM. When you pass `--scratch` explicitly, ohoutrans trusts it (no space pre-check or automatic fallback directory).
@@ -116,6 +137,8 @@ With `--output /data/sample`, results are written in `/data/` prefixed with `sam
 ---
 
 ## 3. Recommended Parameters
+
+**Which mode to pick**: prefer `--ref` (the recommended mode) when you have a conspecific or close-relative reference — the closer the reference, the bigger the benefit. Choose reference-free de novo only when you have no reference or only a distantly diverged cross-genus reference.
 
 The defaults are already tuned as the recommended starting point. Change a setting below only for a specific scenario; run `ohoutrans --help` for every flag and advanced tuning knob.
 
