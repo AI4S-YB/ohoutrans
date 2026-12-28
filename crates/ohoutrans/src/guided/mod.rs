@@ -677,6 +677,55 @@ pub fn run_guided(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
 
     // 6a. 主 fasta 与精确 gene_trans_map（gene_trans_map 同步写流，零 String 累积）
     let novel_in_main_active = resolve_contig_recruit(args.guided_novel_in_main, non_dna_frac);
+    // 计算允许并入主 fasta 的 (novel_cis 下标, ci)，保持 novg 编号与 novel.fa 侧车一一对应：
+    // 1) 长度 ≥ --novel-min-len（默认 600）；2) 与参考已归属转录本（locus_tx）的 21-mer（步长 3）重叠比例 < --novel-max-main-overlap（默认 0.3，1.0 关闭）。
+    // 重叠集合仅在 Stage 6 短暂构建、随块释放（Stage 6 内存远低于 Stage 5 峰值，不抬整体峰值 RSS）；序列碱基不做任何改动。
+    let mut novel_merge_pos: Vec<(usize, usize)> = Vec::new();
+    if novel_in_main_active {
+        let cand: Vec<(usize, usize)> = novel_cis
+            .iter()
+            .enumerate()
+            .filter(|(_, &ci)| contigs.seq(ci).len() >= args.novel_min_len)
+            .map(|(i, &ci)| (i, ci))
+            .collect();
+        if args.novel_max_main_overlap < 1.0 && !cand.is_empty() {
+            let total_tx_bp: usize = (0..tx_fa.len()).map(|ri| tx_fa.seq(ri).len()).sum();
+            let mut ref_kmers: Vec<u64> = Vec::with_capacity(total_tx_bp / 3 + 16);
+            for ri in 0..tx_fa.len() {
+                kmer2::for_each_canon_u64(tx_fa.seq(ri), 21, |off, canon, _| {
+                    if off % 3 == 0 {
+                        ref_kmers.push(canon);
+                    }
+                });
+            }
+            ref_kmers.sort_unstable();
+            ref_kmers.dedup();
+            ref_kmers.shrink_to_fit();
+            let rk: &[u64] = ref_kmers.as_slice();
+            let thr = args.novel_max_main_overlap;
+            novel_merge_pos = pool.install(|| {
+                cand.into_par_iter()
+                    .filter(|&(_, ci)| {
+                        let seq = contigs.seq(ci);
+                        let mut hit = 0usize;
+                        let mut tot = 0usize;
+                        kmer2::for_each_canon_u64(seq, 21, |off, canon, _| {
+                            if off % 3 == 0 {
+                                tot += 1;
+                                if rk.binary_search(&canon).is_ok() {
+                                    hit += 1;
+                                }
+                            }
+                        });
+                        let ov = if tot == 0 { 0.0 } else { hit as f64 / tot as f64 };
+                        ov < thr
+                    })
+                    .collect()
+            });
+        } else {
+            novel_merge_pos = cand;
+        }
+    }
     let mut n_main_tx = 0usize;
     let mut n_novel_main = 0usize;
     {
@@ -697,10 +746,7 @@ pub fn run_guided(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
         // 序列 100% 来自未定位样本 contig 原文；按 --novel-min-len 过滤掉过短 UTR/非编码片段，避免稀释结构精确度。
         // gene_id 与 novel.fa 侧车保持同一 novg 编号，便于交叉核对；novel.fa 仍完整保留全部 novel_cis。
         if novel_in_main_active {
-            for (i, &ci) in novel_cis.iter().enumerate() {
-                if contigs.seq(ci).len() < args.novel_min_len {
-                    continue;
-                }
+            for &(i, ci) in &novel_merge_pos {
                 let g = format!("novg{:06}", i + 1);
                 let tx = format!("{g}_i1");
                 writeln!(w, ">{tx}")?;

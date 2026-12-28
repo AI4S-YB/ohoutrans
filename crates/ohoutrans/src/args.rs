@@ -249,11 +249,14 @@ pub struct OhoutransArgs {
     pub guided_max_isoforms: usize,
     pub guided_max_reads_per_locus: usize,
     pub guided_contigs: Option<PathBuf>,
-    /// 未定位 novel 并入主 fasta 的模式（`--contig-novel auto|on|off`，默认 `auto`）：
-    /// `auto` 在非 DNA 单独定位 contig 占比 >4% 时开启；并入序列以 `novg*` 命名，长度受 `--novel-min-len` 限制。
+    /// 未定位 novel 并入主 fasta 的模式（`--contig-novel on|auto|off`，默认 `on`）：
+    /// 并入序列 100% 来自样本未定位 contig 并以 `novg*` 命名，长度与参考主序列重叠分别受 `--novel-min-len` / `--novel-max-main-overlap` 限制；
+    /// `auto` 为旧的非 DNA 单独定位占比 >4% 分歧判据（仅跨属开启）。
     pub guided_novel_in_main: ContigRecruitMode,
     /// 并入主 fasta 的 novel contig 最短长度（`--novel-min-len`，默认 600；0 = 不额外过滤）。
     pub novel_min_len: usize,
+    /// 并入 novel 与参考已归属转录本的 21-mer 重叠比例上限（`--novel-max-main-overlap`，默认 0.3；1.0 = 关闭重叠过滤）。
+    pub novel_max_main_overlap: f64,
     /// `--guided-engine bin|graph`（默认 `bin`）。
     pub guided_engine: GuidedEngine,
     /// `--guided-ref-weight`（graph 引擎参考先验权重 β，默认 1.0）。
@@ -338,11 +341,12 @@ pub fn help_text() -> String {
          \x20 --guided-max-isoforms <N> Max isoforms emitted per locus (default: 10, >=1)\n\
          \x20 --guided-max-reads-per-locus <N>  Per-locus recruited seq cap (default: 2000000)\n\
          \x20 --guided-contigs <FASTA>  Skip de novo contig front-end, load given contigs\n\
-         \x20 --contig-novel <MODE>      Unplaced novel into main FASTA: auto (default) | on | off\n\
-         \x20                          auto turns on when non-DNA-only placed contigs >4%\n\
+         \x20 --contig-novel <MODE>      Unplaced novel into main FASTA: on (default) | auto | off\n\
+         \x20                          auto keeps legacy divergence rule (non-DNA-only contigs >4%)\n\
          \x20 --no-contig-novel        Shortcut for --contig-novel off (conflicts with --contig-novel)\n\
          \x20 --novel-min-len <bp>     Min len of novel contigs merged into main FASTA (default: 600; 0 = off)\n\
-         \x20 --guided-include-novel    Legacy alias: --contig-novel on (and --novel-min-len 0 unless set)\n\
+         \x20 --novel-max-main-overlap <F> Max 21-mer overlap of novel to ref-assigned tx (default: 0.3; 1 = off)\n\
+         \x20 --guided-include-novel    Legacy alias: --contig-novel on (min-len 0, overlap 1 unless set)\n\
          \x20 --guided-engine <bin|graph>  Per-locus engine: bin (default) | graph (ref scaffold)\n\
          \x20 --guided-ref-weight <F>   graph engine ref prior weight beta >=0 (default: 1.0; 0 = sample-only)\n\
          \x20 --guided-witness-cov <N>  graph engine sample witness min read count (default: 2)\n\
@@ -760,20 +764,28 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
             )));
         }
         None => {
-            if legacy_inc_novel {
+            if legacy_inc_novel || !no_contig_novel {
                 ContigRecruitMode::On
-            } else if no_contig_novel {
-                ContigRecruitMode::Off
             } else {
-                ContigRecruitMode::Auto
+                ContigRecruitMode::Off
             }
         }
     };
     let mut novel_min_len = cli.uint_flag("--novel-min-len", 600usize)?;
     let novel_min_len_explicit = cli.was_given("--novel-min-len");
-    // 向后兼容：单独使用旧旗标 --guided-include-novel 且未显式给 --novel-min-len 时保持历史全量并入
+    let mut novel_max_main_overlap = cli.float_flag("--novel-max-main-overlap", 0.3f64)?;
+    let novel_max_overlap_explicit = cli.was_given("--novel-max-main-overlap");
+    if !novel_max_main_overlap.is_finite() || !(0.0..=1.0).contains(&novel_max_main_overlap) {
+        return Err(CliError::usage(format!(
+            "Error, invalid --novel-max-main-overlap value: {novel_max_main_overlap} (must be finite in 0..=1)"
+        )));
+    }
+    // 向后兼容：单独使用旧旗标 --guided-include-novel 时未显式给出的过滤项保持历史「无额外门槛」
     if legacy_inc_novel && !novel_min_len_explicit {
         novel_min_len = 0;
+    }
+    if legacy_inc_novel && !novel_max_overlap_explicit {
+        novel_max_main_overlap = 1.0;
     }
     let ge_str = cli.value_flag("--guided-engine")?;
     let guided_engine_explicit = ge_str.is_some();
@@ -980,6 +992,7 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
             ("--contig-novel", contig_novel_explicit),
             ("--no-contig-novel", no_contig_novel),
             ("--novel-min-len", novel_min_len_explicit),
+            ("--novel-max-main-overlap", novel_max_overlap_explicit),
             ("--guided-engine", guided_engine_explicit),
             ("--guided-ref-weight", cli.was_given("--guided-ref-weight")),
             ("--guided-witness-cov", cli.was_given("--guided-witness-cov")),
@@ -1115,6 +1128,7 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
         guided_contigs,
         guided_novel_in_main,
         novel_min_len,
+        novel_max_main_overlap,
         guided_engine,
         guided_ref_weight,
         guided_witness_cov,
@@ -1692,8 +1706,13 @@ mod contig_novel_tests {
     #[test]
     fn contig_novel_modes_and_default_length() {
         let d = parse_with(&[]).unwrap();
-        assert_eq!(d.guided_novel_in_main, ContigRecruitMode::Auto);
+        assert_eq!(d.guided_novel_in_main, ContigRecruitMode::On);
         assert_eq!(d.novel_min_len, 600);
+        assert!((d.novel_max_main_overlap - 0.3).abs() < 1e-12);
+
+        let auto_m = parse_with(&["--contig-novel", "auto"]).unwrap();
+        assert_eq!(auto_m.guided_novel_in_main, ContigRecruitMode::Auto);
+        assert!(auto_m.novel_min_len == 600 && (auto_m.novel_max_main_overlap - 0.3).abs() < 1e-12);
 
         let on = parse_with(&["--contig-novel", "on"]).unwrap();
         assert_eq!(on.guided_novel_in_main, ContigRecruitMode::On);
@@ -1714,10 +1733,12 @@ mod contig_novel_tests {
         let legacy = parse_with(&["--guided-include-novel"]).unwrap();
         assert_eq!(legacy.guided_novel_in_main, ContigRecruitMode::On);
         assert_eq!(legacy.novel_min_len, 0, "旧旗标未指定 --novel-min-len 时保持全量并入");
+        assert!((legacy.novel_max_main_overlap - 1.0).abs() < 1e-12, "旧旗标未指定重叠上限时保持关闭过滤");
 
-        let explicit_len = parse_with(&["--guided-include-novel", "--novel-min-len", "500"]).unwrap();
+        let explicit_len = parse_with(&["--guided-include-novel", "--novel-min-len", "500", "--novel-max-main-overlap", "0.4"]).unwrap();
         assert_eq!(explicit_len.guided_novel_in_main, ContigRecruitMode::On);
         assert_eq!(explicit_len.novel_min_len, 500);
+        assert!((explicit_len.novel_max_main_overlap - 0.4).abs() < 1e-12);
 
         assert!(parse_with(&["--guided-include-novel", "--contig-novel", "on"]).is_ok());
     }
@@ -1730,6 +1751,9 @@ mod contig_novel_tests {
         assert!(parse_with(&["--guided-include-novel", "--contig-novel", "off"]).is_err());
         assert!(parse_with(&["--guided-include-novel", "--contig-novel", "auto"]).is_err());
         assert!(parse_with(&["--novel-min-len", "-5"]).is_err());
+        assert!(parse_with(&["--novel-max-main-overlap", "-0.1"]).is_err());
+        assert!(parse_with(&["--novel-max-main-overlap", "1.2"]).is_err());
+        assert!(parse_with(&["--novel-max-main-overlap", "nan"]).is_err());
     }
 
     #[test]
@@ -1750,6 +1774,7 @@ mod contig_novel_tests {
         assert!(h.contains("--contig-novel"));
         assert!(h.contains("--no-contig-novel"));
         assert!(h.contains("--novel-min-len"));
+        assert!(h.contains("--novel-max-main-overlap"));
         assert!(h.contains("--guided-include-novel"));
     }
 }

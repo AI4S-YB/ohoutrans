@@ -556,11 +556,13 @@ fn genome_gff_multi_isoform_paralog_minus_unexpressed_and_novel() {
         let best_g3 = g3_txs.iter().map(|s| best_match_identity(s, &g3_tx)).fold(0.0f64, f64::max);
         assert!(best_g3 > 0.97, "rf={rf} G3 负链转录本找回一致度过低: {best_g3} (g3_txs lens {:?})", g3_txs.iter().map(|s| s.len()).collect::<Vec<_>>());
 
-        // novel：默认在主 fasta 之外，在 novel.fa 侧车里
+        // novel：novel.fa 侧车始终全量非空；默认 --contig-novel on 下若并入主 fasta，novg 序列必须满足默认长度门槛 >=600
         let nov_f = out.parent().unwrap().join(format!("{stem}.novel.fa"));
         let nov_recs = fasta_seqs(&nov_f);
         assert!(!nov_recs.is_empty(), "novel.fa 应非空");
-        assert!(!txs.iter().any(|(h, _)| h.starts_with("novg")), "默认 novel 不进主 fasta");
+        for (h, s) in txs.iter().filter(|(h, _)| h.starts_with("novg")) {
+            assert!(s.len() >= 600, "默认 novel 并入主 fasta 的序列应 ≥600 bp: {} len={}", h, s.len());
+        }
     }
 
     // --guided-include-novel 测一次（用 unstranded 新 output，且默认开 regroup 测侧车产物）
@@ -587,7 +589,7 @@ fn genome_gff_multi_isoform_paralog_minus_unexpressed_and_novel() {
     // --contig-novel 模式与 --novel-min-len 门槛：极高门槛不并入 novg、显式 on + 门槛 0 并入、off 不并入
     for (tag, cn_extra, expect_novel) in [
         ("novlen_huge", vec!["--contig-novel", "on", "--novel-min-len", "99999999"], false),
-        ("novmode_on_l0", vec!["--contig-novel", "on", "--novel-min-len", "0"], true),
+        ("novmode_on_l0", vec!["--contig-novel", "on", "--novel-min-len", "0", "--novel-max-main-overlap", "1"], true),
         ("novmode_off", vec!["--contig-novel", "off"], false),
     ] {
         let out_n = d.join(format!("out_{tag}"));
