@@ -973,14 +973,30 @@ fn run_locus_assembly_to_file(
     let f = File::create(out_fa_path)?;
     let mut w = BufWriter::new(f);
     let mut seen_hash: FxHashSet<u128> = FxHashSet::default();
+    let mut ed_prev: Vec<u16> = Vec::new();
+    let mut ed_cur: Vec<u16> = Vec::new();
     for (li, cand_slot) in per_locus_seqs.iter_mut().enumerate() {
         let mut cand = std::mem::take(cand_slot);
         if li < unrec_per_locus.len() {
             cand.extend(unrec_per_locus[li].iter().cloned());
         }
-        cand.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
-        let mut kept_count = 0usize;
+        // 跨来源再做一次微泡合并：同簇留连续阅读框更长者当代表（原位替换），序列顺序保持质量序
+        let mut kept_seqs: Vec<Vec<u8>> = Vec::new();
         for s in cand {
+            let mut hit_slot: Option<usize> = None;
+            for (k, ks) in kept_seqs.iter().enumerate() {
+                if local_graph::is_micro_bubble_pair(ks, &s, &mut ed_prev, &mut ed_cur) {
+                    hit_slot = Some(k);
+                    break;
+                }
+            }
+            if hit_slot.is_some() {
+                continue;
+            }
+            kept_seqs.push(s);
+        }
+        let mut kept_count = 0usize;
+        for s in kept_seqs {
             if !seen_hash.insert(seq_fingerprint(&s)) {
                 continue;
             }
@@ -1116,14 +1132,30 @@ fn run_locus_assembly_graph_to_file(
     let f = File::create(out_fa_path)?;
     let mut w = BufWriter::new(f);
     let mut seen_hash: FxHashSet<u128> = FxHashSet::default();
+    let mut ed_prev: Vec<u16> = Vec::new();
+    let mut ed_cur: Vec<u16> = Vec::new();
     for (li, cand_slot) in per_locus_seqs.iter_mut().enumerate() {
         let mut cand = std::mem::take(cand_slot);
         if li < unrec_per_locus.len() {
             cand.extend(unrec_per_locus[li].iter().cloned());
         }
-        cand.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
-        let mut kept_count = 0usize;
+        // 跨来源再做一次微泡合并：同簇留连续阅读框更长者当代表（原位替换），序列顺序保持质量序
+        let mut kept_seqs: Vec<Vec<u8>> = Vec::new();
         for s in cand {
+            let mut hit_slot: Option<usize> = None;
+            for (k, ks) in kept_seqs.iter().enumerate() {
+                if local_graph::is_micro_bubble_pair(ks, &s, &mut ed_prev, &mut ed_cur) {
+                    hit_slot = Some(k);
+                    break;
+                }
+            }
+            if hit_slot.is_some() {
+                continue;
+            }
+            kept_seqs.push(s);
+        }
+        let mut kept_count = 0usize;
+        for s in kept_seqs {
             if !seen_hash.insert(seq_fingerprint(&s)) {
                 continue;
             }

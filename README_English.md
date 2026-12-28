@@ -113,17 +113,17 @@ Every arm is reduced to the **longest transcript per gene** by the same rule (`o
 | Assembly source (same target sample) | Longest transcripts (genes) | N50 (bp) | C (complete) | S (single-copy) | D (duplicated) | F (fragmented) | M (missing) |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Reference-free de novo (default multi-k) | 62,394 | 1,580 | 86.1% | 84.1% | 2.0% | 7.6% | 6.3% |
-| **Guided, conspecific reference (`--ref`)** | 23,375 | 1,948 | **88.7%** | **86.7%** | 1.9% | 6.8% | 4.5% |
-| **Guided, close-relative reference A (`--ref`)** | 22,521 | 1,936 | **89.5%** | **87.2%** | 2.2% | 6.5% | **4.0%** |
-| **Guided, close-relative reference B (`--ref`)** | 21,400 | 1,945 | **87.6%** | **85.4%** | 2.2% | 6.8% | 5.6% |
-| Guided, cross-genus outgroup reference C (`--ref`) | 19,243 | 1,829 | 77.3% | 75.7% | 1.6% | 7.2% | **15.4%** |
-| HISAT2+StringTie (splice-aware alignment to target genome, baseline) | 22,792 | 2,103 | **95.4%** | 93.1% | 2.3% | 3.2% | **1.4%** |
-| Conspecific official EviAnn annotation (reference ceiling) | 35,658 | 1,914 | **95.5%** | 93.1% | 2.4% | 1.9% | 2.6% |
+| **Guided, conspecific reference (`--ref`)** | 23,374 | 1,949 | **92.1%** | 90.3% | 1.8% | 3.7% | 4.2% |
+| **Guided, close-relative reference A (`--ref`)** | 22,520 | 1,936 | **92.8%** | 90.7% | 2.1% | 3.5% | 3.7% |
+| **Guided, close-relative reference B (`--ref`)** | 21,400 | 1,948 | **90.7%** | 88.7% | 2.0% | 3.9% | 5.4% |
+| Guided, cross-genus outgroup reference C (`--ref`) | 19,242 | 1,829 | **80.0%** | 78.5% | 1.5% | 5.0% | 14.9% |
+| HISAT2+StringTie (splice-aware alignment to target genome, baseline) | 22,792 | 2,103 | 95.4% | 93.1% | 2.3% | 3.2% | 1.4% |
+| Conspecific official EviAnn annotation (reference ceiling) | 35,658 | 1,914 | 95.5% | 93.1% | 2.4% | 1.9% | 2.6% |
 
 Key takeaways:
-- **Conspecific and close-relative `--ref` beat de novo**: `C` is 87.6%–89.5% vs 86.1% for de novo, cutting missing BUSCOs from 101 down to 65–90 while keeping duplication `D` low (1.9%–2.2%).
-- **Be careful with distantly diverged cross-genus references**: the cross-genus reference drops to `C` 77.3% (`M` 15.4%), well below de novo. When the reference is that distant, run reference-free de novo as the main assembly or use `--ref` only as a complement.
-- **Strong complementarity**: de novo and conspecific `--ref` uniquely recover 110 and 151 complete BUSCOs respectively, and their **union of complete BUSCOs reaches 95.5% (matching the official annotation reference)**. HISAT2+StringTie reaches 95.4% thanks to direct splice-aware alignment to the target genome. Exact integer counts, overlap analysis, and interpretation are in section 10 of [`docs/guided-benchmark.md`](docs/guided-benchmark.md).
+- **Conspecific and close-relative `--ref` clearly beat de novo**: complete BUSCO `C` is **90.7%–92.8%** vs 86.1% for de novo, cutting missing BUSCOs from 101 down to **60–87** (recovering 14–41 more core conserved genes) while duplication `D` stays low at 1.5%–2.1%.
+- **Cross-genus distant references still lag but improved**: outgroup reference C rises from 77.3% to **80.0%** (`M` 241), still below de novo — when the reference is that distant, use reference-free de novo as the main assembly or `--ref` as a complement.
+- **Complementarity and structure**: de novo and conspecific `--ref` complete BUSCO sets remain complementary (unique complete BUSCOs: 65 for de novo, 162 for `--ref`; **union 1552 / 96.2%**). Conspecific `--ref` exact reference-intron-chain share is ~32.0% (still above StringTie's 30.41%). All four guided rows come from fresh default-pipeline E2E runs; micro-bubble merging and ablation trade-offs are in section 10 of [`docs/guided-benchmark.md`](docs/guided-benchmark.md).
 
 ### 2.5 Resume and common pitfalls
 
@@ -191,7 +191,7 @@ Do not combine regroup tuning flags with `--no-regroup` (ignored with a warning 
 - **One-command Conda setup and CLI self-checks**: added `environment.yml` and `scripts/install_conda.sh` (with `--cn-mirror`); all release binaries support `--help` / `--version` with strict flag validation.
 - **New non-Trinity reference-guided mode (`--ref`)**: supports genome+GFF3/GTF and reference transcript/CDS FASTA references; three placement channels (DNA locus-unique anchors, pure-Rust six-frame protein anchors, miniprot `cs` blocks) plus per-locus IRKE + unitig multi-isoform assembly on sample bases only. Produces a standard two-column `gene_trans_map`, runs `regroup` by default, and adds `gene_manifest.tsv` (`full`/`partial`/`missing`) and sidecars, with checkpoint resume and cross-reference guards.
 - **Dual locus engines and steadily stronger cross-species performance**: `bin` engine improved continually alongside an optional `graph` engine (`--guided-engine graph`) with sample-witness gating (never outputs purely reference-unwitnessed bases). Followed by clean-exon candidate scoring, sample-contig-mediated recruitment (`auto`, +protein on cross-genus references), unrecruited-read de novo + miniprot rescue, and the latest **local projection end extrapolation + two-track unrecruited rescue** (strict long paths plus relaxed `cs` exon blocks fed into local graphs, fixing false breaking of overlapping unitigs due to unanchored flanks at cross-species divergence).
-  - Measured with default `auto` (EviAnn reference gradient of a plant species and its close relatives, all scored against conspecific proteins): expressed protein `id95_cov90` reaches **83.98%** (conspecific reference), **81.40%** (close-relative reference A), and **67.24%** (cross-genus outgroup reference C); BAM-supported protein `id95` reaches **96.52% / 93.71% / 78.73%**. `full` genes increase and `missing` genes decrease in all three tiers, with cross-genus N50 up ~54%. Full factorial tables are in [`docs/guided-benchmark.md`](docs/guided-benchmark.md).
+  - Current default (including micro-bubble cleanup below) measured on fresh end-to-end `auto` runs: expressed protein `id95_cov90` reaches **83.99%** (conspecific), **81.42%** (close-relative A), and **67.35%** (cross-genus C); BAM-supported `id95` reaches **96.53% / 93.72% / 78.86%**. Merging **1–2 bp frameshift micro-bubbles** before the isoform cap (keeping longest-ORF representatives) raises longest-transcript BUSCO completeness by **+2.7 to +3.6pp** across all four reference tiers (novel sidecars and peak memory unchanged; exact reference-intron-chain share dips ~1.3–1.8pp). Details in [`docs/guided-benchmark.md`](docs/guided-benchmark.md).
 - **VMA stability and flat-memory optimizations**: fixed VMA exhaustion (`vm.max_map_count`) during tens-of-millions read normalization caused by per-read heap allocations — contiguous buffers keep peak VMA around ~800–900 (limit 65,530), so **no root `sysctl` changes are needed**. Contiguous arenas for sequences, k-mer tables, and graph buffers also cut peak RSS and runtime substantially (early like-for-like tests dropped peak RSS from ~83 GB to ~21 GB depending on data and threads).
 
 ### Released tags (reverse chronological)

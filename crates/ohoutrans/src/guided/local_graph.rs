@@ -54,6 +54,9 @@ pub struct LocusScratch {
     // 候选结果
     cand_seq: Vec<Vec<u8>>,
     cand_score: Vec<u32>,
+    // 微泡 Levenshtein 带状 DP 复用缓冲（避免逐对堆分配）
+    ed_prev: Vec<u16>,
+    ed_cur: Vec<u16>,
 }
 
 impl LocusScratch {
@@ -82,6 +85,8 @@ impl LocusScratch {
             path_seq: Vec::new(),
             cand_seq: Vec::new(),
             cand_score: Vec::new(),
+            ed_prev: Vec::new(),
+            ed_cur: Vec::new(),
         }
     }
 
@@ -109,6 +114,8 @@ impl LocusScratch {
         self.path_seq.clear();
         self.cand_seq.clear();
         self.cand_score.clear();
+        self.ed_prev.clear();
+        self.ed_cur.clear();
     }
 }
 
@@ -623,7 +630,125 @@ fn clean_exon_score(s_len: usize, slices: &[ProjSeg], min_len_for_insert: usize)
 }
 
 
-/// 判断两条长度相近的序列是否只是微差变体（最佳无缺口偏移对齐一致度 >= 0.995 且重叠 >= 92% 较短长度）。
+/// 三条前向阅读框中最长无终止密码子连续片段的碱基数（纯样本序列内禀指标，用于微泡簇代表选优）。
+/// 只统计前向三框：进入此处的候选已统一为 locus 转录方向。
+pub(crate) fn longest_forward_orf_bp(s: &[u8]) -> usize {
+    let n = s.len();
+    let mut best = 0usize;
+    for off in 0..3 {
+        let mut run = 0usize;
+        let mut i = off;
+        while i + 3 <= n {
+            let c0 = s[i].to_ascii_uppercase();
+            let c1 = s[i + 1].to_ascii_uppercase();
+            let c2 = s[i + 2].to_ascii_uppercase();
+            let is_stop = (c0 == b'T' && c1 == b'A' && (c2 == b'A' || c2 == b'G'))
+                || (c0 == b'T' && c1 == b'G' && c2 == b'A');
+            if is_stop {
+                if run > best {
+                    best = run;
+                }
+                run = 0;
+            } else {
+                run += 3;
+            }
+            i += 3;
+        }
+        if run > best {
+            best = run;
+        }
+    }
+    best
+}
+
+/// 带状 Levenshtein（单位代价插入/删除/替换均为 1）在编辑预算 max_d 内是否可达。
+/// 先去公共前后缀缩小窗口，行最小值超过预算提前退出；prev/cur 为调用方复用的平铺缓冲，零内层堆分配。
+fn levenshtein_leq(a: &[u8], b: &[u8], max_d: usize, prev: &mut Vec<u16>, cur: &mut Vec<u16>) -> bool {
+    if a.len().abs_diff(b.len()) > max_d {
+        return false;
+    }
+    let la = a.len();
+    let lb = b.len();
+    let m = la.min(lb);
+    let mut p = 0usize;
+    while p < m && a[p] == b[p] {
+        p += 1;
+    }
+    let mut q = 0usize;
+    while q < m - p && a[la - 1 - q] == b[lb - 1 - q] {
+        q += 1;
+    }
+    let aa = &a[p..la - q];
+    let bb = &b[p..lb - q];
+    let l = aa.len();
+    let n = bb.len();
+    if l.abs_diff(n) > max_d {
+        return false;
+    }
+    if l == 0 || n == 0 {
+        return l.max(n) <= max_d;
+    }
+    let inf = (max_d as u16) + 1;
+    prev.clear();
+    prev.resize(n + 1, inf);
+    cur.clear();
+    cur.resize(n + 1, inf);
+    for (j, v) in prev.iter_mut().enumerate().take(max_d.min(n) + 1) {
+        *v = j as u16;
+    }
+    for i in 1..=l {
+        for v in cur.iter_mut() {
+            *v = inf;
+        }
+        if i <= max_d {
+            cur[0] = i as u16;
+        }
+        let j0 = i.saturating_sub(max_d).max(1);
+        let j1 = (i + max_d).min(n);
+        if j0 > j1 {
+            return false;
+        }
+        let mut best = inf;
+        for j in j0..=j1 {
+            let cost: u16 = if aa[i - 1] == bb[j - 1] { 0 } else { 1 };
+            let mut v = prev[j - 1] + cost;
+            if prev[j] + 1 < v {
+                v = prev[j] + 1;
+            }
+            if cur[j - 1] + 1 < v {
+                v = cur[j - 1] + 1;
+            }
+            cur[j] = v;
+            if v < best {
+                best = v;
+            }
+        }
+        if best > max_d as u16 {
+            return false;
+        }
+        std::mem::swap(prev, cur);
+    }
+    prev[n] <= max_d as u16
+}
+
+/// 经典 1–2 bp 移码微泡判定（只认样本序列差异本身，不查参考、不看 BUSCO）：
+/// - 长度差只接受 1 或 2 bp（纯单/双碱基插入缺失气泡；0 或 >=3 bp 长度差不按微泡合并——保护 NAGNAG 3 bp
+///   框内剪接及所有 >=3 bp 的外显子/剪接差异）；
+/// - Levenshtein 编辑距离 <=4（容许伴随 1–2 个相邻碱基替换的微泡），几十 bp 以上的真实外显子差异远超预算。
+pub(crate) fn is_micro_bubble_pair(a: &[u8], b: &[u8], prev: &mut Vec<u16>, cur: &mut Vec<u16>) -> bool {
+    let la = a.len();
+    let lb = b.len();
+    if la == 0 || lb == 0 {
+        return false;
+    }
+    let dlen = la.abs_diff(lb);
+    if dlen == 0 || dlen > 2 {
+        return false;
+    }
+    levenshtein_leq(a, b, 4, prev, cur)
+}
+
+// 判断两条长度相近的序列是否只是微差变体（最佳无缺口偏移对齐一致度 >= 0.995 且重叠 >= 92% 较短长度）。
 fn is_near_variant(a: &[u8], b: &[u8]) -> bool {
     let la = a.len() as i64;
     let lb = b.len() as i64;
@@ -1019,17 +1144,42 @@ fn assemble_locus_isoforms_v2(
             .then(cand_seqs[a].cmp(&cand_seqs[b]))
     });
 
-    let mut kept: Vec<Vec<u8>> = Vec::new();
+    // 在 max_isoforms 截断前合并移码微泡近重复：簇内代表取连续阅读框更长者（原位替换），
+    // 避免 1 bp 插入/缺失气泡占满名额；非气泡候选仍按原净外显子有效分顺序入位。
+    let cand_orf: Vec<usize> = cand_seqs.iter().map(|s| longest_forward_orf_bp(s)).collect();
+    let mut kept_idx: Vec<usize> = Vec::new();
     for &ci in &order {
         let s = cand_seqs[ci].as_slice();
-        if kept.iter().any(|ks| contains_subslice(ks, s) || is_near_variant(ks, s)) {
+        let mut bubble_slot: Option<usize> = None;
+        let mut plain_dup = false;
+        for (slot, &kj) in kept_idx.iter().enumerate() {
+            let ks = cand_seqs[kj].as_slice();
+            if contains_subslice(ks, s) || is_near_variant(ks, s) {
+                plain_dup = true;
+                break;
+            }
+            if is_micro_bubble_pair(ks, s, &mut scratch.ed_prev, &mut scratch.ed_cur) {
+                bubble_slot = Some(slot);
+                break;
+            }
+        }
+        if plain_dup {
             continue;
         }
-        kept.push(s.to_vec());
-        if kept.len() >= p.max_isoforms {
-            break;
+        if let Some(slot) = bubble_slot {
+            if cand_orf[ci] > cand_orf[kept_idx[slot]] {
+                kept_idx[slot] = ci;
+            }
+            continue;
+        }
+        if kept_idx.len() < p.max_isoforms {
+            kept_idx.push(ci);
+            if kept_idx.len() >= p.max_isoforms {
+                break;
+            }
         }
     }
+    let mut kept: Vec<Vec<u8>> = kept_idx.into_iter().map(|i| cand_seqs[i].clone()).collect();
 
     if kept.is_empty() {
         // 兜底：取长度达标的独立 unitig（按长度降序，去包含）
@@ -1130,6 +1280,89 @@ pub fn coverage_on_locus(locus_seq: &[u8], transcripts: &[&[u8]], map_k: usize) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn levenshtein_leq_matches_exact_dp_randomized() {
+        fn exact(a: &[u8], b: &[u8]) -> usize {
+            let mut prev: Vec<usize> = (0..=b.len()).collect();
+            let mut cur = vec![0usize; b.len() + 1];
+            for i in 1..=a.len() {
+                cur[0] = i;
+                for j in 1..=b.len() {
+                    let c = if a[i - 1] == b[j - 1] { 0 } else { 1 };
+                    cur[j] = (prev[j - 1] + c).min(prev[j] + 1).min(cur[j - 1] + 1);
+                }
+                std::mem::swap(&mut prev, &mut cur);
+            }
+            prev[b.len()]
+        }
+        let mut state: u64 = 0x9E3779B97F4A7C15;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut pv = Vec::new();
+        let mut cv = Vec::new();
+        for _ in 0..300 {
+            let la = 15 + (next() % 70) as usize;
+            let mut a: Vec<u8> = (0..la).map(|_| b"ACGT"[(next() % 4) as usize]).collect();
+            let mut b = a.clone();
+            let nmut = (next() % 9) as usize;
+            for _ in 0..nmut {
+                let pos = (next() as usize) % (b.len() + 1);
+                match next() % 3 {
+                    0 => b.insert(pos, b"ACGT"[(next() % 4) as usize]),
+                    1 if pos < b.len() => { b.remove(pos); },
+                    _ if pos < b.len() => { b[pos] = b"ACGT"[(next() % 4) as usize]; },
+                    _ => {}
+                }
+            }
+            let d = exact(&a, &b);
+            for md in 0..=7usize {
+                assert_eq!(levenshtein_leq(&a, &b, md, &mut pv, &mut cv), d <= md, "len {} vs {} exact d={} md={}", a.len(), b.len(), d, md);
+            }
+            a.clear();
+        }
+    }
+
+    #[test]
+    fn micro_bubble_pair_protects_nagnag_and_exon_insertion() {
+        let base: Vec<u8> = (0..600).map(|i| b"ACGT"[((i * 7 + i / 11) % 4) as usize]).collect();
+        let mut one_ins = base[..250].to_vec();
+        one_ins.push(b'G');
+        one_ins.extend_from_slice(&base[250..]);
+        let mut three_ins = base[..250].to_vec();
+        three_ins.extend_from_slice(b"GTA");
+        three_ins.extend_from_slice(&base[250..]);
+        let mut exon_ins = base[..250].to_vec();
+        for i in 0..60 { exon_ins.push(b"ACGT"[(i % 4) as usize]); }
+        exon_ins.extend_from_slice(&base[250..]);
+
+        let mut pv = Vec::new();
+        let mut cv = Vec::new();
+        let mut two_ins = base[..250].to_vec();
+        two_ins.extend_from_slice(b"AC");
+        two_ins.extend_from_slice(&base[250..]);
+        let mut four_ins = base[..250].to_vec();
+        four_ins.extend_from_slice(b"ACGT");
+        four_ins.extend_from_slice(&base[250..]);
+        assert!(is_micro_bubble_pair(&base, &one_ins, &mut pv, &mut cv), "1bp indel bubble must merge");
+        assert!(is_micro_bubble_pair(&base, &two_ins, &mut pv, &mut cv), "2bp indel bubble must merge");
+        assert!(!is_micro_bubble_pair(&base, &four_ins, &mut pv, &mut cv), "4bp insertion must NOT merge");
+        assert!(!is_micro_bubble_pair(&base, &three_ins, &mut pv, &mut cv), "3bp NAGNAG indel must NOT merge");
+        assert!(!is_micro_bubble_pair(&base, &exon_ins, &mut pv, &mut cv), "60bp exon insertion must NOT merge");
+    }
+
+    #[test]
+    fn longest_forward_orf_bp_counts_max_stop_free_codon_span() {
+        // 期望值已用独立 Python 三框脚本核对
+        assert_eq!(longest_forward_orf_bp(b"ATGAAAGCCTGA"), 9);
+        assert_eq!(longest_forward_orf_bp(b"ATGTAATAATGA"), 9);
+        assert_eq!(longest_forward_orf_bp(b""), 0);
+        assert_eq!(longest_forward_orf_bp(b"AT"), 0);
+    }
+
     #[test]
     fn extrapolate_u_proj_recovers_divergent_tails() {
         // 构造 600bp 参考，query 前 260bp 与参考一致、末 40bp 全突变（模拟跨物种分歧末端）
