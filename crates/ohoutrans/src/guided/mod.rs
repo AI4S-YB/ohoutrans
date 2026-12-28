@@ -676,7 +676,9 @@ pub fn run_guided(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
     novel_cis.sort_unstable();
 
     // 6a. 主 fasta 与精确 gene_trans_map（gene_trans_map 同步写流，零 String 累积）
+    let novel_in_main_active = resolve_contig_recruit(args.guided_novel_in_main, non_dna_frac);
     let mut n_main_tx = 0usize;
+    let mut n_novel_main = 0usize;
     {
         let f = File::create(&final_fa)?;
         let fm = File::create(&map_path)?;
@@ -691,14 +693,21 @@ pub fn run_guided(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
             writeln!(wm, "{gid}\t{tx_name}")?;
             n_main_tx += 1;
         }
-        if args.guided_include_novel {
+        // novel 并入主 fasta（--contig-novel auto|on|off，默认 auto 仅在非 DNA 定位占比 >4% 的跨属分歧开启）：
+        // 序列 100% 来自未定位样本 contig 原文；按 --novel-min-len 过滤掉过短 UTR/非编码片段，避免稀释结构精确度。
+        // gene_id 与 novel.fa 侧车保持同一 novg 编号，便于交叉核对；novel.fa 仍完整保留全部 novel_cis。
+        if novel_in_main_active {
             for (i, &ci) in novel_cis.iter().enumerate() {
+                if contigs.seq(ci).len() < args.novel_min_len {
+                    continue;
+                }
                 let g = format!("novg{:06}", i + 1);
                 let tx = format!("{g}_i1");
                 writeln!(w, ">{tx}")?;
                 write_wrapped_seq(&mut w, contigs.seq(ci))?;
                 writeln!(wm, "{g}\t{tx}")?;
                 n_main_tx += 1;
+                n_novel_main += 1;
             }
         }
         w.flush()?;
@@ -851,8 +860,9 @@ pub fn run_guided(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
         "未运行"
     };
     eprintln!(
-        "-- ohoutrans | 有参组装汇总：参考基因 {}（full {} / partial {} / missing {}），主 fasta 转录本 {}（其中参考归属 {}，novel {}），miniprot：{}；输出 {}",
-        n_loci, n_full, n_partial, n_missing, n_main_tx, tx_hdr.len(), novel_cis.len(), mp_status, final_fa.display()
+        "-- ohoutrans | 有参组装汇总：参考基因 {}（full {} / partial {} / missing {}），主 fasta 转录本 {}（参考归属 {} + 并入 novel {}；novel.fa 侧车共 {} 条，--contig-novel 模式 {:?} 生效={}），miniprot：{}；输出 {}",
+        n_loci, n_full, n_partial, n_missing, n_main_tx, tx_hdr.len(), n_novel_main, novel_cis.len(),
+        args.guided_novel_in_main, novel_in_main_active, mp_status, final_fa.display()
     );
     if n_main_tx == 0 {
         eprintln!("WARNING: 有参模式未产出满足长度/支持条件的转录本——请查看 {} 的 status/covered_frac 以及 {} 的定位明细", manifest_path.display(), placements_path.display());

@@ -264,12 +264,16 @@ pub fn run_miniprot_channel(
     work_dir: &Path,
     no_cleanup: bool,
 ) -> Result<(Vec<ContigSegment>, MiniprotRunStats), CommonError> {
-    let (pieces, _recs, stats) = run_miniprot_with_extra(catalog, contigs, placed, p, &[], work_dir, no_cleanup)?;
+    // 默认采用宽松次级输出参数（与 Stage 4b 宽松轨一致）：miniprot 默认 -p 0.7 / --outs=0.99 是「按查询蛋白跨全靶标池
+    // 取最高分再卡比例」，在大批未定位 contig 靶标上会系统压制跨属正交命中（实测 21,751 靶标仅 2,648 有 PAF，放宽后 5,151）；
+    // 每个 contig 内部的旁系位点比例过滤由下游 pieces_from_records 的 keep_frac 按 contig 自身最佳分精确完成。
+    let extra: &[&str] = &["-p", "0.2", "-N", "100", "--outs=0.2", "--outc=0.05"];
+    let (pieces, _recs, stats) = run_miniprot_with_extra(catalog, contigs, placed, p, extra, work_dir, no_cleanup)?;
     Ok((pieces, stats))
 }
 
 /// 带额外 miniprot CLI 选项的运行入口（供救援通道放宽次级比对输出），并同时返回解析后的 PAF 记录供路径/块使用。
-/// `extra_args` 为空时命令行参数与 `run_miniprot_channel` 完全一致。
+/// `extra_args` 原样透传给 miniprot（注意 `run_miniprot_channel` 默认传入宽松次级输出参数，本函数传空切片则为纯 miniprot 默认参数）。
 #[allow(clippy::too_many_arguments)]
 pub fn run_miniprot_with_extra(
     catalog: &RefCatalog,

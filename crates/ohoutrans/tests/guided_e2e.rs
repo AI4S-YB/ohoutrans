@@ -583,6 +583,32 @@ fn genome_gff_multi_isoform_paralog_minus_unexpressed_and_novel() {
     assert!(out2.parent().unwrap().join(format!("{stem2}.family_map")).is_file(), "regroup 默认应产 family_map");
     let main2 = fasta_seqs(&final_fa2);
     assert!(main2.iter().any(|(h, _)| h.starts_with("novg")), "--guided-include-novel 应把 novel 并入主 fasta");
+
+    // --contig-novel 模式与 --novel-min-len 门槛：极高门槛不并入 novg、显式 on + 门槛 0 并入、off 不并入
+    for (tag, cn_extra, expect_novel) in [
+        ("novlen_huge", vec!["--contig-novel", "on", "--novel-min-len", "99999999"], false),
+        ("novmode_on_l0", vec!["--contig-novel", "on", "--novel-min-len", "0"], true),
+        ("novmode_off", vec!["--contig-novel", "off"], false),
+    ] {
+        let out_n = d.join(format!("out_{tag}"));
+        let sc_n = d.join(format!("sc_{tag}"));
+        let mut evec: Vec<&str> = vec![
+            "--ref", fa_path.to_str().unwrap(),
+            "--gff", gff_path.to_str().unwrap(),
+            "--guided-contigs", contigs_fa.to_str().unwrap(),
+        ];
+        evec.extend(cn_extra);
+        let av = base_args("fq", &r1, Some(&r2), &out_n, &sc_n, &evec);
+        let f_n = run_guided_with_args(&av).unwrap();
+        let m_n = fasta_seqs(&f_n);
+        assert_eq!(
+            m_n.iter().any(|(h, _)| h.starts_with("novg")), expect_novel,
+            "{tag} novg 并入主 fasta 结果与预期不符"
+        );
+        // 无论是否并入主 fasta，novel.fa 侧车都照常产出
+        let stem_n = f_n.file_name().unwrap().to_str().unwrap().strip_suffix(".fasta").unwrap().to_string();
+        assert!(out_n.parent().unwrap().join(format!("{stem_n}.novel.fa")).is_file(), "{tag} novel.fa 侧车缺失");
+    }
 }
 
 #[test]

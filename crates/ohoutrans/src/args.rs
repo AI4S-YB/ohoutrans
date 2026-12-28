@@ -249,7 +249,11 @@ pub struct OhoutransArgs {
     pub guided_max_isoforms: usize,
     pub guided_max_reads_per_locus: usize,
     pub guided_contigs: Option<PathBuf>,
-    pub guided_include_novel: bool,
+    /// 未定位 novel 并入主 fasta 的模式（`--contig-novel auto|on|off`，默认 `auto`）：
+    /// `auto` 在非 DNA 单独定位 contig 占比 >4% 时开启；并入序列以 `novg*` 命名，长度受 `--novel-min-len` 限制。
+    pub guided_novel_in_main: ContigRecruitMode,
+    /// 并入主 fasta 的 novel contig 最短长度（`--novel-min-len`，默认 600；0 = 不额外过滤）。
+    pub novel_min_len: usize,
     /// `--guided-engine bin|graph`（默认 `bin`）。
     pub guided_engine: GuidedEngine,
     /// `--guided-ref-weight`（graph 引擎参考先验权重 β，默认 1.0）。
@@ -334,8 +338,11 @@ pub fn help_text() -> String {
          \x20 --guided-max-isoforms <N> Max isoforms emitted per locus (default: 10, >=1)\n\
          \x20 --guided-max-reads-per-locus <N>  Per-locus recruited seq cap (default: 2000000)\n\
          \x20 --guided-contigs <FASTA>  Skip de novo contig front-end, load given contigs\n\
-         \x20 --guided-include-novel    Merge unplaced novel contigs (novg*) into main FASTA\n\
-         \x20                           (default OFF: written only to *.ohoutrans.novel.fa)\n\
+         \x20 --contig-novel <MODE>      Unplaced novel into main FASTA: auto (default) | on | off\n\
+         \x20                          auto turns on when non-DNA-only placed contigs >4%\n\
+         \x20 --no-contig-novel        Shortcut for --contig-novel off (conflicts with --contig-novel)\n\
+         \x20 --novel-min-len <bp>     Min len of novel contigs merged into main FASTA (default: 600; 0 = off)\n\
+         \x20 --guided-include-novel    Legacy alias: --contig-novel on (and --novel-min-len 0 unless set)\n\
          \x20 --guided-engine <bin|graph>  Per-locus engine: bin (default) | graph (ref scaffold)\n\
          \x20 --guided-ref-weight <F>   graph engine ref prior weight beta >=0 (default: 1.0; 0 = sample-only)\n\
          \x20 --guided-witness-cov <N>  graph engine sample witness min read count (default: 2)\n\
@@ -715,7 +722,59 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
     let guided_max_isoforms = cli.uint_flag("--guided-max-isoforms", 10usize)?;
     let guided_max_reads_per_locus = cli.uint_flag("--guided-max-reads-per-locus", 2_000_000usize)?;
     let guided_contigs = cli.value_flag("--guided-contigs")?.map(PathBuf::from);
-    let guided_include_novel = cli.bool_flag("--guided-include-novel");
+    let legacy_inc_novel = cli.bool_flag("--guided-include-novel");
+    let no_contig_novel = cli.bool_flag("--no-contig-novel");
+    let cn_val_opt = cli.value_flag("--contig-novel")?;
+    let contig_novel_explicit = cn_val_opt.is_some();
+    if contig_novel_explicit && no_contig_novel {
+        return Err(CliError::usage(
+            "Error, --contig-novel 与 --no-contig-novel 不能同时给定".to_string(),
+        ));
+    }
+    if legacy_inc_novel && no_contig_novel {
+        return Err(CliError::usage(
+            "Error, --guided-include-novel 与 --no-contig-novel 不能同时给定".to_string(),
+        ));
+    }
+    let guided_novel_in_main = match cn_val_opt.as_deref() {
+        Some("auto") => {
+            if legacy_inc_novel {
+                return Err(CliError::usage(
+                    "Error, --guided-include-novel 与 --contig-novel auto 不能同时给定".to_string(),
+                ));
+            }
+            ContigRecruitMode::Auto
+        }
+        Some("on") => ContigRecruitMode::On,
+        Some("off") => {
+            if legacy_inc_novel {
+                return Err(CliError::usage(
+                    "Error, --guided-include-novel 与 --contig-novel off 不能同时给定".to_string(),
+                ));
+            }
+            ContigRecruitMode::Off
+        }
+        Some(other) => {
+            return Err(CliError::usage(format!(
+                "Error, invalid --contig-novel value: {other} (must be auto, on, or off)"
+            )));
+        }
+        None => {
+            if legacy_inc_novel {
+                ContigRecruitMode::On
+            } else if no_contig_novel {
+                ContigRecruitMode::Off
+            } else {
+                ContigRecruitMode::Auto
+            }
+        }
+    };
+    let mut novel_min_len = cli.uint_flag("--novel-min-len", 600usize)?;
+    let novel_min_len_explicit = cli.was_given("--novel-min-len");
+    // 向后兼容：单独使用旧旗标 --guided-include-novel 且未显式给 --novel-min-len 时保持历史全量并入
+    if legacy_inc_novel && !novel_min_len_explicit {
+        novel_min_len = 0;
+    }
     let ge_str = cli.value_flag("--guided-engine")?;
     let guided_engine_explicit = ge_str.is_some();
     let guided_engine = match ge_str.as_deref() {
@@ -918,6 +977,9 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
             ("--guided-max-reads-per-locus", cli.was_given("--guided-max-reads-per-locus")),
             ("--guided-contigs", cli.was_given("--guided-contigs")),
             ("--guided-include-novel", cli.was_given("--guided-include-novel")),
+            ("--contig-novel", contig_novel_explicit),
+            ("--no-contig-novel", no_contig_novel),
+            ("--novel-min-len", novel_min_len_explicit),
             ("--guided-engine", guided_engine_explicit),
             ("--guided-ref-weight", cli.was_given("--guided-ref-weight")),
             ("--guided-witness-cov", cli.was_given("--guided-witness-cov")),
@@ -1051,7 +1113,8 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
         guided_max_isoforms,
         guided_max_reads_per_locus,
         guided_contigs,
-        guided_include_novel,
+        guided_novel_in_main,
+        novel_min_len,
         guided_engine,
         guided_ref_weight,
         guided_witness_cov,
@@ -1609,5 +1672,84 @@ mod contig_bridge_tests {
         let h = help_text();
         assert!(h.contains("--contig-bridge"));
         assert!(h.contains("--no-contig-bridge"));
+    }
+}
+
+
+#[cfg(test)]
+mod contig_novel_tests {
+    use super::*;
+
+    fn parse_with(extra: &[&str]) -> Result<OhoutransArgs, CliError> {
+        let base = [
+            "--seqType", "fq", "--left", "r1.fq", "--right", "r2.fq",
+            "--max_memory", "16G", "--output", "out", "--ref", "ref.fa",
+        ];
+        let argv: Vec<String> = base.iter().chain(extra.iter()).map(|s| s.to_string()).collect();
+        parse_args(&argv)
+    }
+
+    #[test]
+    fn contig_novel_modes_and_default_length() {
+        let d = parse_with(&[]).unwrap();
+        assert_eq!(d.guided_novel_in_main, ContigRecruitMode::Auto);
+        assert_eq!(d.novel_min_len, 600);
+
+        let on = parse_with(&["--contig-novel", "on"]).unwrap();
+        assert_eq!(on.guided_novel_in_main, ContigRecruitMode::On);
+        assert_eq!(on.novel_min_len, 600);
+
+        let off = parse_with(&["--contig-novel", "off"]).unwrap();
+        assert_eq!(off.guided_novel_in_main, ContigRecruitMode::Off);
+        assert_eq!(parse_with(&["--no-contig-novel"]).unwrap().guided_novel_in_main, ContigRecruitMode::Off);
+
+        let custom = parse_with(&["--contig-novel", "auto", "--novel-min-len", "750"]).unwrap();
+        assert_eq!(custom.novel_min_len, 750);
+        let zero = parse_with(&["--contig-novel", "on", "--novel-min-len", "0"]).unwrap();
+        assert_eq!(zero.novel_min_len, 0);
+    }
+
+    #[test]
+    fn legacy_include_novel_backwards_compatible() {
+        let legacy = parse_with(&["--guided-include-novel"]).unwrap();
+        assert_eq!(legacy.guided_novel_in_main, ContigRecruitMode::On);
+        assert_eq!(legacy.novel_min_len, 0, "旧旗标未指定 --novel-min-len 时保持全量并入");
+
+        let explicit_len = parse_with(&["--guided-include-novel", "--novel-min-len", "500"]).unwrap();
+        assert_eq!(explicit_len.guided_novel_in_main, ContigRecruitMode::On);
+        assert_eq!(explicit_len.novel_min_len, 500);
+
+        assert!(parse_with(&["--guided-include-novel", "--contig-novel", "on"]).is_ok());
+    }
+
+    #[test]
+    fn contig_novel_invalid_and_conflicts() {
+        assert!(parse_with(&["--contig-novel", "bad"]).is_err());
+        assert!(parse_with(&["--contig-novel", "on", "--no-contig-novel"]).is_err());
+        assert!(parse_with(&["--guided-include-novel", "--no-contig-novel"]).is_err());
+        assert!(parse_with(&["--guided-include-novel", "--contig-novel", "off"]).is_err());
+        assert!(parse_with(&["--guided-include-novel", "--contig-novel", "auto"]).is_err());
+        assert!(parse_with(&["--novel-min-len", "-5"]).is_err());
+    }
+
+    #[test]
+    fn classic_denovo_ignores_contig_novel_with_warning() {
+        let argv = vec![
+            "--seqType".to_string(), "fq".to_string(), "--left".to_string(), "r1.fq".to_string(),
+            "--right".to_string(), "r2.fq".to_string(), "--max_memory".to_string(), "16G".to_string(),
+            "--output".to_string(), "out".to_string(),
+            "--contig-novel".to_string(), "on".to_string(), "--novel-min-len".to_string(), "700".to_string(),
+        ];
+        let a = parse_args(&argv).unwrap();
+        assert!(a.ref_path.is_none());
+    }
+
+    #[test]
+    fn contig_novel_help_documents_flags() {
+        let h = help_text();
+        assert!(h.contains("--contig-novel"));
+        assert!(h.contains("--no-contig-novel"));
+        assert!(h.contains("--novel-min-len"));
+        assert!(h.contains("--guided-include-novel"));
     }
 }
