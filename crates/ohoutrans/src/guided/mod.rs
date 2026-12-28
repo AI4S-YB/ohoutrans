@@ -418,11 +418,18 @@ pub fn run_guided(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
     drop(dna_placed_ctg);
     let non_dna_frac = (n_placed_any.saturating_sub(n_placed_dna)) as f64 / n_placed_any.max(1) as f64;
     let contig_recruit_active = resolve_contig_recruit(args.guided_contig_recruit, non_dna_frac);
+    let contig_bridge_active = resolve_contig_recruit(args.guided_contig_bridge, non_dna_frac);
     eprintln!(
         "-- ohoutrans | contig 中介投票招募：模式 {:?}，非 DNA 单独定位 contig 占比 {:.2}%，本次生效 = {}",
         args.guided_contig_recruit,
         non_dna_frac * 100.0,
         if contig_recruit_active { "开启" } else { "关闭" }
+    );
+    eprintln!(
+        "-- ohoutrans | 完整 contig 桥接（bin 引擎）：模式 {:?}，非 DNA 单独定位 contig 占比 {:.2}%，本次生效 = {}",
+        args.guided_contig_bridge,
+        non_dna_frac * 100.0,
+        if contig_bridge_active { "开启" } else { "关闭" }
     );
     let recruit_mode_cur = format!("contig_recruit={}\n", if contig_recruit_active { 1 } else { 0 });
     let contig_index_opt: Option<recruit::ContigAnchorIndex> = if contig_recruit_active {
@@ -589,7 +596,12 @@ pub fn run_guided(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
         (Ok(a), Ok(b), Ok(c)) => a >= b && a >= c,
         _ => false,
     };
-    if checkpoint_exists(&locus_asm_ok) && locus_tx_fa.is_file() && tx_newer_than_unrec {
+    let cb_mode_file = guided_dir.join("contig_bridge_mode.txt");
+    let cb_mode_cur = format!("contig_bridge={}\n", if contig_bridge_active { 1 } else { 0 });
+    let cb_mode_ok = fs::read_to_string(&cb_mode_file)
+        .map(|s| s == cb_mode_cur)
+        .unwrap_or(false);
+    if checkpoint_exists(&locus_asm_ok) && locus_tx_fa.is_file() && tx_newer_than_unrec && cb_mode_ok {
         eprintln!("---- ohoutrans checkpoint found, skipping: {}", locus_asm_ok.display());
     } else {
         if checkpoint_exists(&locus_asm_ok) {
@@ -608,6 +620,7 @@ pub fn run_guided(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
                 &unrec_per_locus,
                 &unrec_pieces_flat,
                 &unrec_piece_range,
+                contig_bridge_active,
             )?,
             GuidedEngine::Graph => run_locus_assembly_graph_to_file(
                 args,
@@ -623,6 +636,7 @@ pub fn run_guided(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
                 &unrec_piece_range,
             )?,
         }
+        fs::write(&cb_mode_file, &cb_mode_cur)?;
         run_with_checkpoint(&locus_asm_ok, "Guided per-locus local assembly done", || Ok(()))?;
     }
     // bins 对两个引擎的局组装完全相同：只在两个引擎的局组装断点都已立起后才删除，
@@ -873,6 +887,7 @@ fn run_locus_assembly_to_file(
     unrec_per_locus: &[Vec<Vec<u8>>],
     unrec_pieces: &reference::FlatFasta,
     unrec_piece_range: &[(usize, usize)],
+    contig_bridge_active: bool,
 ) -> Result<(), CommonError> {
     let mut segs_sorted = segments.to_vec();
     segs_sorted.sort_by_key(|s| s.locus_idx);
@@ -897,6 +912,50 @@ fn run_locus_assembly_to_file(
             seg_byte_span.push((st, seg_bytes_arena.len() as u32 - st));
         } else {
             seg_byte_span.push((0, 0));
+        }
+    }
+
+    // 完整 contig 桥接（仅 bridge 开启时构建，关闭时保持空 range 零额外内存）：
+    // 在原切片之外补充定位到该位点的完整样本 contig（按位点方向定向），衔接切片切口丢失的内部 k-mer。
+    let mut locus_full_range = vec![(0usize, 0usize); n_loci];
+    let mut full_ctg_arena: Vec<u8> = Vec::new();
+    let mut full_ctg_span: Vec<(u32, u32)> = Vec::new();
+    if contig_bridge_active {
+        let mut full_items: Vec<(u32, bool)> = Vec::new();
+        {
+            let mut seen_ci: FxHashSet<u32> = FxHashSet::default();
+            for li in 0..n_loci {
+                seen_ci.clear();
+                let st = full_items.len();
+                let (s0, s1) = locus_seg_range[li];
+                for s in &segs_sorted[s0..s1] {
+                    if (s.contig_idx as usize) >= contigs.len() {
+                        continue;
+                    }
+                    if seen_ci.insert(s.contig_idx) {
+                        full_items.push((s.contig_idx, s.minus));
+                    }
+                }
+                locus_full_range[li] = (st, full_items.len());
+            }
+        }
+        full_ctg_span.reserve(full_items.len());
+        for &(ci, mflag) in &full_items {
+            let st = full_ctg_arena.len() as u32;
+            let raw = contigs.seq(ci as usize);
+            if mflag {
+                for &b in raw.iter().rev() {
+                    full_ctg_arena.push(match b {
+                        b'A' => b'T', b'T' => b'A', b'C' => b'G', b'G' => b'C',
+                        x => x.to_ascii_uppercase(),
+                    });
+                }
+            } else {
+                for &b in raw {
+                    full_ctg_arena.push(b.to_ascii_uppercase());
+                }
+            }
+            full_ctg_span.push((st, full_ctg_arena.len() as u32 - st));
         }
     }
 
@@ -947,6 +1006,12 @@ fn run_locus_assembly_to_file(
                         let (u0, u1) = unrec_piece_range[li];
                         for ui in u0..u1.min(unrec_pieces.len()) {
                             csegs.push(unrec_pieces.seq(ui));
+                        }
+                    }
+                    if contig_bridge_active && li < locus_full_range.len() {
+                        let (f0, f1) = locus_full_range[li];
+                        for &(o, l) in &full_ctg_span[f0..f1] {
+                            csegs.push(&full_ctg_arena[o as usize..(o + l) as usize]);
                         }
                     }
                     let res = assemble_locus(
@@ -1187,6 +1252,7 @@ mod contig_auto_tests {
         use crate::args::ContigRecruitMode;
         assert!(!super::resolve_contig_recruit(ContigRecruitMode::Auto, 0.019));
         assert!(!super::resolve_contig_recruit(ContigRecruitMode::Auto, 0.04));
+        assert!(!super::resolve_contig_recruit(ContigRecruitMode::Auto, 0.0242));
         assert!(super::resolve_contig_recruit(ContigRecruitMode::Auto, 0.096));
         assert!(super::resolve_contig_recruit(ContigRecruitMode::On, 0.01));
         assert!(!super::resolve_contig_recruit(ContigRecruitMode::Off, 0.50));

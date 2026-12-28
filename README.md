@@ -108,7 +108,7 @@ ohoutrans --seqType fq --left R1.fq.gz --right R2.fq.gz \
 
 ### 4. BUSCO 完整性对比（每基因最长转录本）
 
-全部按同一规则取每个基因最长的一条转录本（`ohoutrans` 按 `gene_trans_map` 的 `gene_id` 分组；StringTie 按其 GTF `gene_id` 分组），用 **BUSCO 6.1.0 `-m transcriptome`**（默认 Metaeuk + HMMER）、离线 **`embryophyta_odb10`**（`n=1,614`）评估。有参各臂均为默认 `--guided-engine bin`、默认 `auto` 招募与默认开启救援：
+全部按同一规则取每个基因最长的一条转录本（`ohoutrans` 按 `gene_trans_map` 的 `gene_id` 分组；StringTie 按其 GTF `gene_id` 分组），用 **BUSCO 6.1.0 `-m transcriptome`**（默认 Metaeuk + HMMER）、离线 **`embryophyta_odb10`**（`n=1,614`）评估。有参各臂均为默认 `--guided-engine bin`、默认 `auto` 招募、默认开启救援与默认 `--contig-bridge auto`：
 
 | 组装来源（同一目标样本） | 最长转录本数 | N50 (bp) | C（完整） | S（单拷贝） | D（重复） | F（片段） | M（缺失） |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -116,14 +116,14 @@ ohoutrans --seqType fq --left R1.fq.gz --right R2.fq.gz \
 | **有参·本种参考（`--ref`）** | 23,374 | 1,949 | **92.1%** | 90.3% | 1.8% | 3.7% | 4.2% |
 | **有参·近缘种参考 A（`--ref`）** | 22,520 | 1,936 | **92.8%** | 90.7% | 2.1% | 3.5% | 3.7% |
 | **有参·近缘种参考 B（`--ref`）** | 21,400 | 1,948 | **90.7%** | 88.7% | 2.0% | 3.9% | 5.4% |
-| 有参·跨属外类群参考 C（`--ref`） | 19,242 | 1,829 | **80.0%** | 78.5% | 1.5% | 5.0% | 14.9% |
+| 有参·跨属外类群参考 C（`--ref`） | 19,681 | 2,067 | **82.6%** | 79.1% | 3.5% | 3.5% | 13.9% |
 | HISAT2+StringTie（本种基因组比对组装，对照） | 22,792 | 2,103 | 95.4% | 93.1% | 2.3% | 3.2% | 1.4% |
 | 本种 EviAnn 官方注释（参照上界） | 35,658 | 1,914 | 95.5% | 93.1% | 2.4% | 1.9% | 2.6% |
 
 读表要点：
-- **本种与同属近缘 `--ref` 明显优于无参**：完整度 `C` **90.7%–92.8%** vs 无参 86.1%，缺失 `M` 从无参 101 个降到 **60–87 个**（少漏 14–41 个核心保守基因），且重复 `D` 维持在 1.5%–2.1% 低位。
-- **跨属远缘参考仍偏低但已回升**：跨属外类群参考 `C` 从 77.3% 升到 **80.0%**（缺失 241 个），仍低于无参——参考分歧远到跨属时建议以无参为主、或把 `--ref` 结果作补充。
-- **互补性与结构口径**：无参与本种有参完整 BUSCO 互补（无参独有 65 个、本种有参独有 162 个，**并集 1552 个 / 96.2%**）；本种有参精确内含子链占比约 32.0%（仍高于 StringTie 的 30.41%）。四档均为全新默认全链实测，微泡合并机制与消融取舍见 [`docs/guided-benchmark.md`](docs/guided-benchmark.md) 第十节。
+- **本种与同属近缘 `--ref` 明显优于无参**：完整度 `C` **90.7%–92.8%** vs 无参 86.1%，缺失 `M` 从无参 101 个降到 **60–87 个**（少漏 14–41 个核心保守基因）；这三档 `auto` 自动关闭完整 contig 桥接，输出与 Layer 1 线上版完全一致、重复 `D` 保持 1.8%–2.1% 低位。
+- **跨属远缘参考在 `--contig-bridge auto` 开启后大幅提升**：跨属外类群参考 `C` 达 **82.6%**（缺失 225 个，`F` 56 个；`D` 由 1.5% 升到 3.5%），仍低于无参的 86.1%——参考分歧远到跨属时建议以无参为主、或把 `--ref` 结果作补充（跨属蛋白 `id95` 已升至 73.50%、BAM 支撑 85.33%）。
+- **互补性与结构口径**：无参与本种有参完整 BUSCO 互补（无参独有 65 个、本种有参独有 162 个，**并集 1552 个 / 96.2%**）；本种有参精确内含子链占比约 32.0%（仍高于 StringTie 的 30.41%）。四档均为全新默认全链实测，微泡合并与完整 contig 桥接的机制及消融取舍见 [`docs/guided-benchmark.md`](docs/guided-benchmark.md) 第十节。
 
 ### 5. 断点续跑与必避的坑
 
@@ -171,6 +171,7 @@ ohoutrans --seqType fq --left R1.fq.gz --right R2.fq.gz \
 |---|---|---|
 | 本种/近缘参考标准跑法 | 只加 `--ref`（+`--gff`），或按需加 `--no-regroup` | 默认 `bin` 引擎、contig 招募 `auto`、未招募救援开、miniprot 通道开 |
 | 跨物种 / 远缘参考 | 直接用默认 `auto`；特别远缘可试 `--contig-recruit on` | `auto` 在「非 DNA 通道单独定位 contig 占比 >4%」时自动开启样本 contig 中介投票招募（跨属分歧约 10% 会自动开，本种/近缘约 2% 自动关）。`--no-contig-recruit` 强制关（不能与 `--contig-recruit` 同传） |
+| 远缘/跨物种参考下切片断缝桥接 | 保持默认 `--contig-bridge auto` | 默认 `auto`：与 `--contig-recruit auto` 同一个分歧判据（非 DNA 单独定位 contig 占比 >4% 自动开启，实测本种 ~1.9%、近缘 ~2.0–2.4%、跨属 ~9.6%）。开启后把定位完整样本 contig 追加进局部位点图（`--guided-engine bin`），修复切片切碎长 contig 丢内部 k-mer 的问题；关闭零额外开销，本种/近缘自动关闭保持原输出。可手动 `on`/`off` 或用 `--no-contig-bridge` 强制关 |
 | 未招募救援 | 保持默认开启；想省约半分钟可关 `--no-unrec-rescue` | 未招募 reads 自 de novo + 严格/宽松双轨 miniprot 拆解与块回喂局部图。`--unrec-min-contig`（默认 `120`，≥60）控制进 miniprot 的 unitig 最短长度 |
 | novel 并入主结果 | `--guided-include-novel` | 默认 novel 只在 `.novel.fa` 侧车，不进主 fasta |
 | 限制每基因 isoform 数 | `--guided-max-isoforms 5` | 默认 `10`（≥1），按净外显子有效分排序优先保留干净 isoform |
@@ -191,7 +192,7 @@ ohoutrans --seqType fq --left R1.fq.gz --right R2.fq.gz \
 - **一键部署与 CLI 自检**：新增 `environment.yml` 与 `scripts/install_conda.sh`（含 `--cn-mirror`），所有发布二进制补齐 `--help` / `--version` 与参数报错校验。
 - **新增非 Trinity 路线的参考引导有参模式（`--ref`）**：支持基因组+GFF3/GTF 与参考转录本/CDS FASTA；三通道 contig 定位（DNA 唯一锚点、纯 Rust 6 帧蛋白锚点、miniprot `cs` 块）、IRKE + unitig 局部多异构体组装，序列 100% 样本碱基；兼容两列 `gene_trans_map` 与默认 `regroup`，附 `gene_manifest.tsv`（`full`/`partial`/`missing`）等侧车，支持断点续跑与换参考防串。
 - **位点解图双引擎与跨物种能力持续增强**：`--guided-engine bin` 持续优化，另提供参考骨架进图的 `graph` 引擎供 A/B（样本见证门控保证不输出纯参考未见证碱基）。随后加入净外显子有效分候选选优、样本 contig 中介投票招募 `auto`（跨属蛋白净提升）、未招募 reads 自 de novo + miniprot 救援，以及本轮的**局部图参考投影首尾外推 + 双轨未招募救援**（严格长路径 + 宽松 `cs` 外显子块回喂局部图，并修复跨物种未锚定头尾导致的相邻 unitig 误断边）。
-  - 当前默认（已合并下条微泡清理）全新 `auto` 端到端实测：表达蛋白 `id95_cov90` 本种参考 **83.99%**、近缘种参考 A **81.42%**、跨属外类群参考 C **67.35%**；BAM 支撑蛋白 `id95` 分别达 **96.53% / 93.72% / 78.86%**；另对局部位点输出合并 **1–2 bp 移码微泡**并保留簇内连续阅读框最长者当代表，使四档参考最长集 BUSCO 完整度提升 **+2.7～+3.6pp**（novel 与峰值内存不变；精确参考内含子链占比小幅回落 1.3–1.8pp）。详见 [`docs/guided-benchmark.md`](docs/guided-benchmark.md)。
+  - 当前默认（已合并下条微泡清理）全新 `auto` 端到端实测：表达蛋白 `id95_cov90` 本种参考 **83.99%**、近缘种参考 A **81.42%**、跨属外类群参考 C **73.50%**；BAM 支撑蛋白 `id95` 分别达 **96.53% / 93.72% / 85.33%**；另对局部位点输出合并 **1–2 bp 移码微泡**并保留簇内连续阅读框最长者当代表，使四档参考最长集 BUSCO 完整度提升 **+2.7～+3.6pp**（novel 与峰值内存不变；精确参考内含子链占比小幅回落 1.3–1.8pp）；另新增 `--contig-bridge auto`（跨属分歧参考自动开启完整 contig 桥接进局部图，本种/近缘自动关闭零改动），跨属蛋白 `id95` 再升 6.15pp、BUSCO `C` 再升 2.6pp。详见 [`docs/guided-benchmark.md`](docs/guided-benchmark.md)。
 - **大规模数据稳定性与内存优化**：修复千万级 reads 归一化时逐条小分配导致的 VMA 耗尽（`vm.max_map_count`）崩溃——平铺缓冲后峰值 VMA 约 800–900（上限 65,530），**不需要 root 改内核参数**；reads/contig 存储、计数表与图缓冲全面改为连续内存布局，峰值 RSS 与耗时显著下降（早期同规模测试峰值 RSS 从 ~83 GB 降至 ~21 GB 量级，具体取决于数据与线程数）。
 
 ### 已发布 tag 一览（时间倒序）

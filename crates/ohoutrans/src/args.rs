@@ -234,6 +234,10 @@ pub struct OhoutransArgs {
     pub guided_min_anchors: usize,
     /// contig 中介投票招募模式（默认 `auto`：非 DNA 定位 contig 占比 >4% 时开启，`--no-contig-recruit` 强制关）。
     pub guided_contig_recruit: ContigRecruitMode,
+    /// 局部位点完整 contig 桥接模式（`--contig-bridge auto|on|off`，默认 `auto`，bin 引擎下生效）：
+    /// 开启时把定位到该位点的完整样本 contig 也加入局部图，避免切片间隙切断内部 k-mer；
+    /// `auto` 复用非 DNA 单独定位 contig 占比 >4% 的跨物种分歧判据，本种/近缘自动关闭保持切片精确性。
+    pub guided_contig_bridge: ContigRecruitMode,
     /// contig 中介投票的最低命中 k-mer 票数（`--contig-recruit-min-anchors`，默认 8）。
     pub guided_contig_min_anchors: usize,
     pub guided_read_min_anchors: usize,
@@ -340,6 +344,9 @@ pub fn help_text() -> String {
          \x20 --contig-recruit <MODE>   Sample-contig-mediated recruitment: auto (default) | on | off\n\
          \x20 --no-contig-recruit       Shortcut for --contig-recruit off (conflicts with --contig-recruit)\n\
          \x20 --contig-recruit-min-anchors <N>  Min contig k-mer votes to recruit (default: 8, >=2)\n\
+         \x20 --contig-bridge <MODE>   bin local full-contig bridge: auto (default) | on | off\n\
+         \x20                         auto turns on when non-DNA-only placed contigs >4%\n\
+         \x20 --no-contig-bridge      Shortcut for --contig-bridge off (conflicts with --contig-bridge)\n\
          \x20 (tx names <gene_id>_i1..; gene_id from GFF gene ID, or ref acc / --ref-gene-map)\n\
          \n\
          Advanced (defaults recommended):\n\
@@ -677,6 +684,27 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
             )));
         }
     };
+    let no_contig_bridge = cli.bool_flag("--no-contig-bridge");
+    let cb_val_opt = cli.value_flag("--contig-bridge")?;
+    let contig_bridge_explicit = cb_val_opt.is_some();
+    if contig_bridge_explicit && no_contig_bridge {
+        return Err(CliError::usage(
+            "Error, --contig-bridge 与 --no-contig-bridge 不能同时给定".to_string(),
+        ));
+    }
+    let guided_contig_bridge = match cb_val_opt.as_deref() {
+        None => {
+            if no_contig_bridge { ContigRecruitMode::Off } else { ContigRecruitMode::Auto }
+        }
+        Some("auto") => ContigRecruitMode::Auto,
+        Some("on") => ContigRecruitMode::On,
+        Some("off") => ContigRecruitMode::Off,
+        Some(other) => {
+            return Err(CliError::usage(format!(
+                "Error, invalid --contig-bridge value: {other} (must be auto, on, or off)"
+            )));
+        }
+    };
     let guided_contig_min_anchors = cli.uint_flag("--contig-recruit-min-anchors", 8usize)?;
     let guided_read_min_anchors = cli.uint_flag("--guided-read-min-anchors", 3usize)?;
     let guided_min_margin = cli.float_flag("--guided-min-margin", 2.0f64)?;
@@ -877,6 +905,8 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
             ("--guided-min-anchors", cli.was_given("--guided-min-anchors")),
             ("--contig-recruit", contig_recruit_explicit),
             ("--no-contig-recruit", no_contig_recruit),
+            ("--contig-bridge", contig_bridge_explicit),
+            ("--no-contig-bridge", no_contig_bridge),
             ("--contig-recruit-min-anchors", cli.was_given("--contig-recruit-min-anchors")),
             ("--guided-read-min-anchors", cli.was_given("--guided-read-min-anchors")),
             ("--guided-min-margin", cli.was_given("--guided-min-margin")),
@@ -1010,6 +1040,7 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
         guided_seed_k,
         guided_min_anchors,
         guided_contig_recruit,
+        guided_contig_bridge,
         guided_contig_min_anchors,
         guided_read_min_anchors,
         guided_min_margin,
@@ -1547,5 +1578,36 @@ mod tests {
             assert!(h.contains(needle), "help missing {needle}");
         }
         assert!(!h.to_lowercase().contains("jellyfish"));
+    }
+}
+
+#[cfg(test)]
+mod contig_bridge_tests {
+    use super::*;
+
+    fn parse_with(extra: &[&str]) -> Result<OhoutransArgs, CliError> {
+        let base = [
+            "--seqType", "fq", "--left", "r1.fq", "--right", "r2.fq",
+            "--max_memory", "16G", "--output", "out", "--ref", "ref.fa",
+        ];
+        let argv: Vec<String> = base.iter().chain(extra.iter()).map(|s| s.to_string()).collect();
+        parse_args(&argv)
+    }
+
+    #[test]
+    fn contig_bridge_parse_modes_and_conflicts() {
+        assert_eq!(parse_with(&[]).unwrap().guided_contig_bridge, ContigRecruitMode::Auto);
+        assert_eq!(parse_with(&["--contig-bridge", "on"]).unwrap().guided_contig_bridge, ContigRecruitMode::On);
+        assert_eq!(parse_with(&["--contig-bridge", "off"]).unwrap().guided_contig_bridge, ContigRecruitMode::Off);
+        assert_eq!(parse_with(&["--no-contig-bridge"]).unwrap().guided_contig_bridge, ContigRecruitMode::Off);
+        assert!(parse_with(&["--contig-bridge", "bad"]).is_err());
+        assert!(parse_with(&["--contig-bridge", "on", "--no-contig-bridge"]).is_err());
+    }
+
+    #[test]
+    fn contig_bridge_help_documents_auto() {
+        let h = help_text();
+        assert!(h.contains("--contig-bridge"));
+        assert!(h.contains("--no-contig-bridge"));
     }
 }
