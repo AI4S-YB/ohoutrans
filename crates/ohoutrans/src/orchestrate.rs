@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 use ohoutrans_chrysalis::pipeline::{run_chrysalis_pipeline, ChrysalisParams};
 use ohoutrans_common::error::CommonError;
 use ohoutrans_inchworm::irke::{
-    compute_sequence_assemblies_parallel, compute_sequence_assemblies_parallel128,
-    prune_some_kmers, prune_some_kmers_narrow, write_kmer_count_report, AssemblyParams, IrkeParams,
+    compute_sequence_assemblies_parallel, compute_sequence_assemblies_parallel_sharded128,
+    prune_some_kmers, prune_some_kmers_sharded128, write_kmer_count_report, AssemblyParams, IrkeParams,
     Monitor,
 };
 use ohoutrans_kmer::counter::estimate_hash_size;
@@ -890,12 +890,12 @@ pub fn run_ohoutrans(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
 ///
 /// 返回 inchworm 产物 fasta 路径（可能指向空文件——判定归调用方: 主线报错,
 /// multi-k 中间轮降级）。
-/// 一轮 k-mer 计数的内存形态（刀M8, 2026-09-06 内存战役）: 33≤k≤64 走
-/// u128 窄链（save/注入/剪枝/PARALLEL 目录全程 u128, KmerId 宽表不物化）;
-/// 其余 k 与 resume 回退（counts_bin 读回 = 全宽记录）走 CountMap 宽链。
+/// 一轮 k-mer 计数的内存形态: 33≤k≤64 走分片直通 u128 窄链（计数后保留不交分片表直接做注入/逐片剪枝/并发目录，
+/// 免终点合并全量 `out` 表、免 `FxHashMap→DashMap` 双表拷贝、免 9GB 全量宽键剪枝快照——显著压低计数与 IRKE 峰值 RSS）;
+/// 其余 k 走 CountMap 宽链。`TRM3` 断点文件格式与旧版完全兼容。
 enum RoundCounts {
     Wide(ohoutrans_kmer::counter::CountMap),
-    Narrow128(rustc_hash::FxHashMap<u128, u32>),
+    Sharded128(ohoutrans_kmer::counter::ShardedNarrowMap128),
 }
 
 fn run_count_and_inchworm(
@@ -940,22 +940,19 @@ fn run_count_and_inchworm(
                 let per_thread = (estimate / KMER_ENTRY_BYTES / args.cpu.max(1) as u64) as usize;
                 // 分层窄键计数（k≤32 u64 / k≤64 u128）, 键值多重集与 KmerId
                 // 直计相等（counter::count_layered_matches_wide）
-                let counts =
-                    match ohoutrans_kmer::counter::count_fasta_data_layered128(
+                let counts = if (33..=64).contains(&k) {
+                    let sh = ohoutrans_kmer::counter::count_fasta_data_sharded128(
                         &data, k, ds, per_thread,
-                    ) {
-                        Some(m) => {
-                            ohoutrans_kmer::counter::save_counts_bin128(&counts_bin, &m, k, ds)?;
-                            RoundCounts::Narrow128(m)
-                        }
-                        None => {
-                            let c = ohoutrans_kmer::counter::count_fasta_data_layered(
-                                &data, k, ds, per_thread,
-                            );
-                            save_counts(&counts_bin, &c, k, ds)?;
-                            RoundCounts::Wide(c)
-                        }
-                    };
+                    );
+                    ohoutrans_kmer::counter::save_counts_sharded128(&counts_bin, &sh, k, ds)?;
+                    RoundCounts::Sharded128(sh)
+                } else {
+                    let c = ohoutrans_kmer::counter::count_fasta_data_layered(
+                        &data, k, ds, per_thread,
+                    );
+                    save_counts(&counts_bin, &c, k, ds)?;
+                    RoundCounts::Wide(c)
+                };
                 drop(data); // 计数后无消费方（trusted 另读; 落盘已流式）
                 fs::write(&count_ok, b"")?;
                 return Ok(Some(counts));
@@ -987,28 +984,36 @@ fn run_count_and_inchworm(
                     let mut counts = match counts_mem {
                         Some(c) => c,
                         None if checkpoint_exists(&counts_bin) => {
-                            RoundCounts::Wide(load_counts(&counts_bin, k, ds)?)
+                            if (33..=64).contains(&k) {
+                                RoundCounts::Sharded128(
+                                    ohoutrans_kmer::counter::load_counts_sharded128(
+                                        &counts_bin, k, ds,
+                                    )?,
+                                )
+                            } else {
+                                RoundCounts::Wide(load_counts(&counts_bin, k, ds)?)
+                            }
                         }
                         None => {
                             let data = fs::read(target_fa)?;
                             let estimate = estimate_hash_size(args.max_memory, data.len() as u64);
                             let per_thread =
                                 (estimate / KMER_ENTRY_BYTES / args.cpu.max(1) as u64) as usize;
-                            match ohoutrans_kmer::counter::count_fasta_data_layered128(
-                                &data,
-                                k,
-                                ds,
-                                per_thread,
-                            ) {
-                                Some(m) => RoundCounts::Narrow128(m),
-                                None => RoundCounts::Wide(
+                            if (33..=64).contains(&k) {
+                                RoundCounts::Sharded128(
+                                    ohoutrans_kmer::counter::count_fasta_data_sharded128(
+                                        &data, k, ds, per_thread,
+                                    ),
+                                )
+                            } else {
+                                RoundCounts::Wide(
                                     ohoutrans_kmer::counter::count_fasta_data_layered(
                                         &data,
                                         k,
                                         ds,
                                         per_thread,
                                     ),
-                                ),
+                                )
                             }
                         }
                     };
@@ -1020,8 +1025,8 @@ fn run_count_and_inchworm(
                             RoundCounts::Wide(c) => {
                                 ohoutrans_kmer::counter::inject_trusted_kmers(c, &tdata, k, ds)
                             }
-                            RoundCounts::Narrow128(m) => {
-                                ohoutrans_kmer::counter::inject_trusted_kmers128(m, &tdata, k, ds)
+                            RoundCounts::Sharded128(m) => {
+                                ohoutrans_kmer::counter::inject_trusted_sharded128(m, &tdata, k, ds)
                             }
                         };
                         eprintln!(
@@ -1064,23 +1069,21 @@ fn run_count_and_inchworm(
                         &mut buf,
                     )?;
                 }
-                RoundCounts::Narrow128(mut narrow) => {
-                    write_kmer_count_report(&round_dir.join("inchworm.kmer_count"), narrow.len())?;
+                RoundCounts::Sharded128(mut sh) => {
+                    write_kmer_count_report(&round_dir.join("inchworm.kmer_count"), sh.size())?;
                     eprintln!(
                         "Pruning kmers (min_kmer_count={} min_any_entropy=1 min_ratio_non_error=0.005)",
                         args.min_kmer_count
                     );
-                    prune_some_kmers_narrow(
-                        &mut narrow,
-                        k,
-                        ds,
+                    prune_some_kmers_sharded128(
+                        &mut sh,
                         args.min_kmer_count,
                         1.0,
                         false,
                         0.005,
                     );
-                    compute_sequence_assemblies_parallel128(
-                        narrow,
+                    compute_sequence_assemblies_parallel_sharded128(
+                        sh,
                         k,
                         ds,
                         &params,

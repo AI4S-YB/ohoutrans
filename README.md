@@ -88,6 +88,7 @@ ohoutrans --seqType fq --left R1.fq.gz --right R2.fq.gz \
 - 单端：`--seqType fq --single SE.fq.gz`（与 `--left/--right` 二选一，不能混用）。
 - 多样本分文件：逗号分隔，如 `--left A_R1.fq.gz,B_R1.fq.gz --right A_R2.fq.gz,B_R2.fq.gz`（顺序一一对应）。
 - 链特异文库：加 `--SS_lib_type FR` 或 `RF`（单端用 `F` 或 `R`）；默认不设为非链特异。FASTA 输入写 `--seqType fa`（`.gz` 自动识别）。
+- **前端计数与 IRKE 内存优化**：`33 ≤ k ≤ 64` 时 k-mer 计数采用分片窄表直通（计数后不做全量大表合并，trusted 注入、剪枝与 IRKE 并发目录直接复用分片表，`TRM3` 断点格式不变），IRKE 线程（`--inchworm_cpu`）默认跟随 `--CPU`。全量实测样本默认多 k（`49,63`）、`--CPU 24` 下，计数 + 两轮 IRKE 的内核峰值 RSS（`VmHWM`）由 **37.40 GiB 降至 23.40 GiB（−37.4%）**，`TRM3` 计数多重集与旧版 100% 一致，详见 [`docs/benchmarks.md`](docs/benchmarks.md)。
 
 ### 3. 输出文件（位于 `--output` 的同级目录）
 
@@ -146,8 +147,8 @@ ohoutrans --seqType fq --left R1.fq.gz --right R2.fq.gz \
 
 | 场景 | 推荐写法 | 说明（默认值） |
 |---|---|---|
-| 多核加速 | `--CPU 16` | 默认 `2`；线程越多峰值内存也会升高 |
-| 内存预算 | `--max_memory 32G` | **必填**；按作业分到的真实内存留点余量填写，不建议虚高 |
+| 多核加速 | `--CPU 16` | 默认 `2`；IRKE 线程默认跟随它（`--inchworm_cpu` 可单独调小）；分片直通计数已削弱计数阶段的线程-内存耦合，其他并行阶段内存仍可能随线程增加 |
+| 内存预算 | `--max_memory 32G` | **必填**；按作业分到的真实内存留点余量填写，不建议虚高（上述全量实测样本 `--CPU 24` 计数+IRKE 峰值约 23.4 GiB，供估算参考） |
 | 中间文件位置 | `--scratch /data/big/scratch` | 强烈建议显式给物理硬盘路径（避免 `/tmp` tmpfs 吃内存） |
 | 最短输出长度 | `--min_contig_length 200` | 默认 `200`（最小允许 `100`）；有参下也是 novel 侧车长度门槛 |
 | k 值策略 | 保持默认 `auto` | 默认按读长自动选多 k（顶 k ≤63，如 150bp 选 `49,63`）。自定义列表用 `--multi-k 25,49,63`（严格递增 `15..=127`）；特殊对比才用 `--KMER_SIZE 25` 单 k |
@@ -193,6 +194,7 @@ ohoutrans --seqType fq --left R1.fq.gz --right R2.fq.gz \
 - **新增非 Trinity 路线的参考引导有参模式（`--ref`）**：支持基因组+GFF3/GTF 与参考转录本/CDS FASTA；三通道 contig 定位（DNA 唯一锚点、纯 Rust 6 帧蛋白锚点、miniprot `cs` 块）、IRKE + unitig 局部多异构体组装，序列 100% 样本碱基；兼容两列 `gene_trans_map` 与默认 `regroup`，附 `gene_manifest.tsv`（`full`/`partial`/`missing`）等侧车，支持断点续跑与换参考防串。
 - **位点解图双引擎与跨物种能力持续增强**：`--guided-engine bin` 持续优化，另提供参考骨架进图的 `graph` 引擎供 A/B（样本见证门控保证不输出纯参考未见证碱基）。随后加入净外显子有效分候选选优、样本 contig 中介投票招募 `auto`（跨属蛋白净提升）、未招募 reads 自 de novo + miniprot 救援，以及本轮的**局部图参考投影首尾外推 + 双轨未招募救援**（严格长路径 + 宽松 `cs` 外显子块回喂局部图，并修复跨物种未锚定头尾导致的相邻 unitig 误断边）。
   - 当前默认（已合并下条微泡清理）全新 `auto` 端到端实测：表达蛋白 `id95_cov90` 本种参考 **83.99%**、近缘种参考 A **81.42%**、跨属外类群参考 C **73.50%**；BAM 支撑蛋白 `id95` 分别达 **96.53% / 93.72% / 85.33%**；另对局部位点输出合并 **1–2 bp 移码微泡**并保留簇内连续阅读框最长者当代表，使四档参考最长集 BUSCO 完整度提升 **+2.7～+3.6pp**（novel 与峰值内存不变；精确参考内含子链占比小幅回落 1.3–1.8pp）；另新增 `--contig-bridge auto`（跨属分歧参考自动开启完整 contig 桥接进局部图，本种/近缘自动关闭零改动），跨属蛋白 `id95` 再升 6.15pp、BUSCO `C` 再升 2.6pp；随后再引入 **miniprot 3c 定位宽松次级输出**与**干净 novel 默认并入主结果（`--contig-novel on` 默认，`--novel-min-len` 默认 600、`--novel-max-main-overlap` 默认 0.3）**：四档默认表达蛋白 `id95` 达 **84.06% / 81.74% / 81.01% / 77.11%**（本种/近缘 A/近缘 B/跨属 C），BAM `id95` 达 **96.58% / 94.04% / 93.17% / 89.45%**，四档 BUSCO `C` 达 **93.2% / 94.0% / 92.7% / 89.5%**（全部高于无参 86.1%，`D` 较未开 novel 基线最多 +1 个）。详见 [`docs/guided-benchmark.md`](docs/guided-benchmark.md)。
+- **Inchworm 默认满线程与前端计数/IRKE 峰值内存再降 37.4%**：`--inchworm_cpu` 默认从固定 6 线程改为跟随 `--CPU`（24 线程下 IRKE 实测提速约 2.14×，显式指定仍生效并封顶到 `--CPU`）；`33 ≤ k ≤ 64` 计数与 IRKE 改为分片窄表直通——512 个分片哈希表统计完不做全量合并、IRKE 并发目录以 `RwLock` 零拷贝包装同一组分片表（不再复制成 `DashMap`），并行组装循环只收集非空产物并在循环结束后立即释放约 4.1 GiB 种子键数组（非空产物顺序与旧实现逐条一致）。`k` 不在 `33..=64` 时仍走原宽表路径。全量实测样本默认多 k、`--CPU 24` 下计数+两轮 IRKE 的 `VmHWM` 峰值从 **37.40 GiB 降到 23.40 GiB**，`TRM3` 计数多重集 100% 相同，下游有参蛋白 `id95`、BAM `id95`、`R90`、BUSCO 均在并行 IRKE 正常波动内不变（详见 [`docs/benchmarks.md`](docs/benchmarks.md)）。
 - **大规模数据稳定性与内存优化**：修复千万级 reads 归一化时逐条小分配导致的 VMA 耗尽（`vm.max_map_count`）崩溃——平铺缓冲后峰值 VMA 约 800–900（上限 65,530），**不需要 root 改内核参数**；reads/contig 存储、计数表与图缓冲全面改为连续内存布局，峰值 RSS 与耗时显著下降（早期同规模测试峰值 RSS 从 ~83 GB 降至 ~21 GB 量级，具体取决于数据与线程数）。
 
 ### 已发布 tag 一览（时间倒序）

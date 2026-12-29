@@ -1037,7 +1037,7 @@ pub fn compute_sequence_assemblies_parallel<W: Write>(
     };
     parallel_greedy_core(
         &sync,
-        &kmers,
+        kmers,
         |kmer: KmerId| kmer,
         &effective,
         aparams,
@@ -1088,7 +1088,7 @@ pub fn compute_sequence_assemblies_parallel128<W: Write>(
     };
     parallel_greedy_core(
         &sync,
-        &kmers,
+        kmers,
         |kmer: u128| KmerId { hi: 0, lo: kmer },
         &effective,
         aparams,
@@ -1107,7 +1107,7 @@ pub fn compute_sequence_assemblies_parallel128<W: Write>(
 #[allow(clippy::too_many_arguments)]
 fn parallel_greedy_core<S, C, W>(
     sync: &C,
-    kmers: &[S],
+    kmers: Vec<S>,
     widen: impl Fn(S) -> KmerId + Sync,
     effective: &IrkeParams,
     aparams: &AssemblyParams,
@@ -1134,17 +1134,19 @@ where
     eprintln!("num threads set to: {}", pool.current_num_threads()); // IRKE.cpp:471-472（omp_get_max_threads）
 
     // ---- IRKE.cpp:504-620: chunk 并行主循环 ----
-    // par_chunks 为带索引的并行迭代器 → collect 保序（全局种子序）；任一 chunk
-    // 的 Err（inchworm 轮数超限 throw 的移植）经 Result 收集提前冒出。
-    let per_chunk: Result<Vec<Vec<Option<IwormRecord>>>, CommonError> = pool.install(|| {
+    // par_chunks 为带索引的并行迭代器 → 外层 Vec 按 chunk 序、内层 Some 记录按种子原序，展平序与原
+    // `Vec<Option<_>>::flatten()` 的非 None 元素序完全恒等（下游首见 hash 去重顺序与产物字节不变）。
+    // 内存优化：绝大多种子返回 None，旧版给全部种子分配 48B Option 槽并保留全部 chunk Vec（亿级种子下
+    // 仅 None 槽位与分配粒度浪费就达十几 GB）；改为只收集非 None 记录，无产出 chunk 零堆分配。
+    let per_chunk: Result<Vec<Vec<IwormRecord>>, CommonError> = pool.install(|| {
         kmers
             .par_chunks(PARALLEL_CHUNK_SIZE)
-            .map(|chunk| {
+            .map(|chunk| -> Result<Vec<IwormRecord>, CommonError> {
                 // 每 chunk 独立 srand(1)（见函数文档 rand 决策）
                 let mut rng = GlibcRand::new(1);
-                let mut buf: Vec<Option<IwormRecord>> = Vec::with_capacity(chunk.len());
+                let mut buf: Vec<IwormRecord> = Vec::new();
                 for &kmer in chunk {
-                    buf.push(parallel_assemble_seed(
+                    if let Some(rec) = parallel_assemble_seed(
                         widen(kmer),
                         sync,
                         effective,
@@ -1153,15 +1155,19 @@ where
                         monitor,
                         init_size,
                         &mut rng,
-                    )?);
+                    )? {
+                        buf.push(rec);
+                    }
                 }
                 Ok(buf)
             })
             .collect()
     });
+    // 主循环结束即释放种子键快照向量（亿级 u128 约 4GB+），不与后续压平/去重缓冲重叠占用。
+    drop(kmers);
     let records: Vec<IwormRecord> = per_chunk?
         .into_iter()
-        .flat_map(|chunk| chunk.into_iter().flatten())
+        .flat_map(|chunk| chunk.into_iter())
         .collect();
 
     if monitor.enabled() {
@@ -2544,5 +2550,238 @@ mod tests {
         let (n2, out2) = build();
         assert_eq!(n2, n);
         assert_eq!(out2, out);
+    }
+}
+
+
+/// 分片窄表只读视图（供复用 `KmerCatalog` 默认前/后向候选计算——不在全表层面分配 `Vec<KmerId>` 快照）。
+struct ShardedNarrowQuery<'a> {
+    map: &'a ohoutrans_kmer::counter::ShardedNarrowMap128,
+}
+
+#[inline]
+fn narrow_canon_u128(kmer: KmerId, k: usize, ds: bool) -> u128 {
+    if ds {
+        ohoutrans_common::kmer::get_ds_kmer_val(kmer, k).lo
+    } else {
+        kmer.lo
+    }
+}
+
+impl KmerCatalog for ShardedNarrowQuery<'_> {
+    fn size(&self) -> usize {
+        self.map.size()
+    }
+    fn get_kmer_length(&self) -> usize {
+        self.map.kmer_length
+    }
+    fn is_double_stranded(&self) -> bool {
+        self.map.ds_mode
+    }
+    fn get_kmer_count(&self, kmer: KmerId) -> u32 {
+        let key = narrow_canon_u128(kmer, self.map.kmer_length, self.map.ds_mode);
+        self.map.get_u128(key)
+    }
+    fn get_kmer_string(&self, kmer: KmerId) -> Vec<u8> {
+        ohoutrans_common::kmer::decode_kmer_from_intval(kmer, self.map.kmer_length)
+    }
+}
+
+/// 分片窄表逐片剪枝（语义与 `prune_some_kmers_narrow` 逐键相同，但只快照单片的 u128 键列表：
+/// 每片 ~百万级键 ×16B ≈ 十几 MB，替代 2.8 亿 ×32B ≈ 9GB 的全表 KmerId 快照；`deletion_list` 仍统一在末尾应用）。
+pub fn prune_some_kmers_sharded128(
+    map: &mut ohoutrans_kmer::counter::ShardedNarrowMap128,
+    min_count: u32,
+    min_entropy: f32,
+    prune_error_kmers: bool,
+    min_ratio_non_error: f32,
+) -> usize {
+    let k = map.kmer_length;
+    let ds = map.ds_mode;
+    let n_shards = map.tables.len();
+    let mut deletion_list: Vec<KmerId> = Vec::new();
+    let mut count_pruned: usize = 0;
+
+    for si in 0..n_shards {
+        let shard_keys: Vec<u128> = map.tables[si].keys().copied().collect();
+        for ku in shard_keys {
+            let kid = KmerId { hi: 0, lo: ku };
+            let ckey = narrow_canon_u128(kid, k, ds);
+            let count = map.get_u128(ckey);
+            if count == 0 {
+                continue;
+            }
+            if count < min_count {
+                map.clear_u128(ckey);
+                count_pruned += 1;
+                continue;
+            }
+            if compute_entropy(kid, k) < min_entropy {
+                map.clear_u128(ckey);
+                count_pruned += 1;
+                continue;
+            }
+            if !prune_error_kmers {
+                continue;
+            }
+            let cand_lists = {
+                let q = ShardedNarrowQuery { map };
+                [q.get_forward_kmer_candidates(kid), q.get_reverse_kmer_candidates(kid)]
+            };
+            for candidates in cand_lists {
+                if candidates.len() <= 1 {
+                    continue;
+                }
+                let dominant_count = candidates[0].1 as i32;
+                for &(candidate_key, candidate_u32) in &candidates[1..] {
+                    if candidate_u32 == 0 {
+                        continue;
+                    }
+                    let candidate_count = candidate_u32 as i32;
+                    let ratio_dominant_count = candidate_count as f32 / dominant_count as f32;
+                    let ratio_curr_count = candidate_count as f32 / count as f32;
+                    if dominant_count > 0
+                        && ratio_dominant_count < min_ratio_non_error
+                        && ratio_curr_count < min_ratio_non_error
+                    {
+                        deletion_list.push(candidate_key);
+                        count_pruned += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if count_pruned > 0 {
+        for kmer in deletion_list {
+            let key = narrow_canon_u128(kmer, k, ds);
+            map.clear_u128(key);
+        }
+    }
+    count_pruned
+}
+
+/// 分片窄表直通 PARALLEL 组装入口：先在无锁的 `&FxHashMap` 分片上收集非零 u128 种子（精确容量），
+/// 再把分片表 move 进 `SyncShardedNarrow128` 并发目录（桶零拷贝），共用同一 `parallel_greedy_core`。
+#[allow(clippy::too_many_arguments)]
+pub fn compute_sequence_assemblies_parallel_sharded128<W: Write>(
+    map: ohoutrans_kmer::counter::ShardedNarrowMap128,
+    kmer_length: usize,
+    ds_mode: bool,
+    params: &IrkeParams,
+    aparams: &AssemblyParams,
+    monitor: &Monitor,
+    two_phase: bool,
+    num_threads: Option<usize>,
+    w: &mut W,
+) -> Result<usize, CommonError> {
+    assert_eq!(map.kmer_length, kmer_length);
+    assert_eq!(map.ds_mode, ds_mode);
+    eprintln!("-populating the kmer seed candidate list.");
+    let mut nz = 0usize;
+    for t in &map.tables {
+        nz += t.values().filter(|&&c| c > 0).count();
+    }
+    let mut kmers: Vec<u128> = Vec::with_capacity(nz);
+    for t in &map.tables {
+        for (&key, &c) in t.iter() {
+            if c > 0 {
+                kmers.push(key);
+            }
+        }
+    }
+    let sync = crate::counter_sync::SyncShardedNarrow128::from_sharded(map);
+    let init_size = sync.size();
+    eprintln!("Kcounter hash size: {init_size}");
+    eprintln!(
+        "Processed {} non-zero abundance kmers in kcounter.",
+        kmers.len()
+    );
+    eprintln!("-Not sorting list of kmers, given parallel mode in effect.");
+    eprintln!(
+        "Total kcounter hash size: {init_size} vs. sorted list size: {}",
+        kmers.len()
+    );
+
+    let effective = IrkeParams {
+        min_connectivity: aparams.min_connectivity,
+        ..*params
+    };
+    parallel_greedy_core(
+        &sync,
+        kmers,
+        |kmer: u128| KmerId { hi: 0, lo: kmer },
+        &effective,
+        aparams,
+        two_phase,
+        monitor,
+        init_size,
+        num_threads,
+        kmer_length,
+        w,
+    )
+}
+
+#[cfg(test)]
+mod sharded_irke_tests {
+    use super::*;
+    use ohoutrans_kmer::counter::{shard_of, ShardedNarrowMap128};
+
+    fn to_sharded(m: &FxHashMap<u128, u32>, k: usize, ds: bool, bits: usize) -> ShardedNarrowMap128 {
+        let mut ts: Vec<FxHashMap<u128, u32>> = (0..(1usize << bits)).map(|_| FxHashMap::default()).collect();
+        for (&key, &c) in m {
+            let s = shard_of(&key, bits);
+            ts[s].insert(key, c);
+        }
+        ShardedNarrowMap128 { tables: ts, shard_bits: bits, kmer_length: k, ds_mode: ds }
+    }
+
+    #[test]
+    fn sharded_prune_matches_narrow_prune() {
+        let k = 21usize;
+        for &ds in &[true, false] {
+            let mut rng_s = 0x12345678u64;
+            let mut m: FxHashMap<u128, u32> = FxHashMap::default();
+            for i in 0..8000u64 {
+                rng_s = rng_s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let key = (rng_s as u128) & ((1u128 << (2 * k)) - 1);
+                let cnt = (i % 9) as u32;
+                m.insert(key, cnt);
+            }
+            for &(mc, pe) in &[(1u32, false), (2, false), (3, true)] {
+                let mut narrow = m.clone();
+                let _ = prune_some_kmers_narrow(&mut narrow, k, ds, mc, 1.0, pe, 0.2);
+                let mut sh = to_sharded(&m, k, ds, 7);
+                let _ = prune_some_kmers_sharded128(&mut sh, mc, 1.0, pe, 0.2);
+                assert_eq!(sh.flatten_for_check(), narrow, "ds={ds} mc={mc} pe={pe} prune mismatch");
+                assert_eq!(sh.size(), narrow.len());
+            }
+        }
+    }
+
+    #[test]
+    fn sharded_parallel_irke_runs_and_outputs_clean_fasta() {
+        let k = 31usize;
+        // 无重复伪随机 DNA（高熵线性 k-mer 路径，不形成环/短重复分支）
+        let mut template: Vec<u8> = Vec::with_capacity(6000);
+        let mut rs: u64 = 0xABCD_1234_5678_9ABC;
+        for _ in 0..6000 {
+            rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17;
+            template.push(b"ACGT"[(rs & 3) as usize]);
+        }
+        let mut m: FxHashMap<u128, u32> = FxHashMap::default();
+        ohoutrans_kmer::counter::for_each_kmer(&template, k, true, |kid| {
+            *m.entry(kid.lo).or_insert(0) += 3;
+        });
+        let sh = to_sharded(&m, k, true, 7);
+        let params = IrkeParams::default();
+        let aparams = AssemblyParams { min_assembly_length: 31, ..Default::default() };
+        let monitor = Monitor::new(1);
+        let mut out = Vec::new();
+        let n = compute_sequence_assemblies_parallel_sharded128(
+            sh, k, true, &params, &aparams, &monitor, true, Some(4), &mut out,
+        ).unwrap();
+        let txt = String::from_utf8(out).unwrap();
+        assert!(n > 0 && txt.contains('>'), "expected IRKE contigs, got n={n}");
     }
 }

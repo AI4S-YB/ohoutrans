@@ -208,3 +208,48 @@ chrysalis 报 `no Inchworm output is detected` 非零退出——与原版 Pipel
   相对 v0.0.1 移植版基线 ~54 min 累计 -79%。
 - **结论**: 本数据规模（10M PE）推荐 16-32 线程（wall/RSS 性价比拐点）；
   更大规模数据下并行收益需另行测量。
+
+## 2026-12-29 · 前端分片直通计数与 IRKE 峰值 RSS 压缩（`33 ≤ k ≤ 64`）
+
+- **数据与环境（匿名）**：同一份全量双端 RNA-seq 样本（约 2,238 万对）经 Stage 1–2 归一化后的同一份 `both.fa`；默认多 k `49,63`、`--CPU 24 --max_memory 128G --no-regroup --no_cleanup`。三臂共享同一 `both.fa` 与 Stage 1–2 断点，只跑到 K63 IRKE 完成（额外等 2s 收尾后停止进程组）。
+- **内存口径**：直接读取程序内部 `.stage_memory` 记录的内核 `VmHWM`（进程生命周期单调高水位，单位 GiB = kB / 1,048,576），不依赖外部定时轮询 `/proc/<pid>/status` 的采样间隔（外部负载高时 0.2s 轮询会漏掉短尖峰）。两臂计时期间存在外部负载波动，wall 时间仅作趋势参考。
+
+### 峰值 RSS 消融（内核 VmHWM，GiB）
+
+| 阶段 | Base（旧窄链：合并 u128 大表 + DashMap 目录 + 全量 Option 收集） | Opt1（仅分片直通计数） | Opt2（分片直通 + IRKE 收集/释放优化） |
+|---|---:|---:|---:|
+| `iter_k49` `kmer_count` | 36.88（末 RSS 16.82） | 23.60（末 RSS 17.39） | **23.40**（末 RSS 17.28） |
+| `iter_k49` `inchworm` | 36.88（末 RSS 0.22） | **32.06**（末 RSS 0.33） | **23.40**（末 RSS 0.39） |
+| `iter_k63` `kmer_count` / `kmer_load` | 37.40（末 RSS 16.77） | 32.06（末 RSS 17.19，HWM 沿用前轮） | **23.40**（末 RSS 16.93） |
+| `iter_k63` `inchworm` | 37.40（末 RSS 0.20） | 32.06（末 RSS 0.26） | **23.40**（末 RSS 0.30） |
+| **全程峰值** | **37.40**（40.16 GB） | **32.06**（−14.3%） | **23.40**（**−14.00 GiB / −37.4%**） |
+
+三处叠加收益对应的根因：
+1. **免全量终点合并**：旧窄链 512 个分片表统计完后合并进一个新 `FxHashMap<u128, u32>`（约 2.7 亿键），合并期两代表格并存，把计数峰值顶到 ~37 GiB；新链保留分片表不交合并（键按 hash 分片互不相交），trusted 注入与逐分片剪枝直接在分片上原地完成。
+2. **IRKE 目录零拷贝包装**：旧链把窄表再整体插入 `DashMap` 才启动 IRKE，新链用 `RwLock<FxHashMap>` 直接包装那 512 个分片表，保留原有「惰性置 0 不删键」清除语义与固定 `size()` 语义。
+3. **IRKE 收尾紧凑收集与种子提前释放**：`parallel_greedy_core` 内各 chunk 直接 `push` 非空 `IwormRecord`（旧实现先建满容量 `Vec<Option<IwormRecord>>` 再 `flatten` 成双份驻留），并行循环一结束立即 `drop(kmers)` 释放约 4.1 GiB 种子 `Vec` 再汇总记录；非空记录的相对先后顺序与旧实现逐条一致，故后续 hash 首次去重和 FASTA 输出顺序逻辑不变。Opt1→Opt2 把 IRKE 自身峰值从 32.06 GiB 压到 ≤23.40 GiB（低于计数峰值，不再冒头）。
+
+### 精确性与断点兼容
+
+- 落盘 `TRM3` 文件（9 字节头 `TRM3` + u32 k + u8 ds，之后每条 36 字节 = 32B `KmerId` LE + 4B count LE）与旧 `save_counts_bin128` / `load_counts_bin` **格式完全互通**，`load_counts_sharded128` 用 8 MiB `BufReader` 流式装载。
+- K49（272,943,556 条）与 K63（279,101,522 条）的 `TRM3` 记录多重集经 numpy 结构化数组多项校验（`n`、键 `lo/hi` 和、计数和 `sum_cnt`、`xor_mix`）：**Opt1 / Opt2 与 Base 全部 100% 一致**（`sum_cnt` K49 = 2,370,137,107，K63 = 2,044,815,088）。
+- K63 注入 K49 `trusted` 后的 `Kcounter hash size` 在 Opt 各臂间相差约 300–470 / 2.80 亿（0.00017%），源于 K49 并行 IRKE 跨次运行的 contig 边界非确定性改变 trusted 输入集合，而非计数差异（K49 初始计数表本身逐整数完全相同）。单元测试对拍验证：同一表上分片剪枝结果与原窄表剪枝 `flatten` 后逐键相等；trusted 注入 vacant-only 计数一致；`TRM3` 保存→既有 `load_counts_bin` 读取与 `load_counts_sharded128` 往返一致。
+- `k < 33` 或 `k > 64` 时 `orchestrate` 仍走原 `CountMap` 宽链路径，行为完全不变。
+
+### 下游有参组装质量核验（同版本 Stage 3–6 fresh）
+
+把 Base 与 Opt2 两组真实 K63 `inchworm.DS.fa` 分别作为 `--guided-contigs` 传给同一个旧版 release 二进制，在**本种参考**下跑全新有参组装（`--CPU 12 --max_memory 96G --no-regroup --no_cleanup --guided-engine bin`，两臂并行各 12 线程），取每基因最长转录本跑 BUSCO 6.1.0 `-m transcriptome`（离线 `embryophyta_odb10`，`n=1,614`）：
+
+| 指标 | Base contigs | Opt2 contigs | 差值 |
+|---|---:|---:|---:|
+| 表达蛋白 `id95_cov90`（TPM≥1） | 84.05% | 84.03% | −0.02pp |
+| BAM 支持蛋白集 `id95` | 96.59% | 96.57% | −0.02pp |
+| 参考主转录本 `R90` | 0.6593 | 0.6590 | −0.0003 |
+| 精确内含子链占比 `iprec` / recall | 0.3120 / 0.6474 | 0.3125 / 0.6480 | +0.0005 / +0.0006 |
+| 主 fasta 转录本数 / N50 | 172,440 / 1,759 | 172,447 / 1,759 | +7 / 0 |
+| manifest full / partial / missing | 17,065 / 9,626 / 8,967 | 17,102 / 9,572 / 8,984 | full +37 |
+| BUSCO C（S / D / F / M，整数） | 93.2%（1477 / 28 / 59 / 50） | 93.4%（1477 / 30 / 59 / 48） | C +2，S 不变，F 不变，M −2，D +2 |
+
+两臂 IRKE contig 池（长度 ≥100 过滤）的蛋白 `id95`（TPM≥1）分别为 79.28%（13,388 条）与 79.179%（13,371 条）。上述所有差异（蛋白/BAM/R90 ≤0.03pp、`iprec` ≤0.05pp、BUSCO C 差 2/1614）均处于并行 IRKE 同参数跨次运行的正常波动带内。BUSCO 的 `S+D=C`、`S/D/F/M` 与 JSON 及 `full_table.tsv` 去重计数交叉核验通过，主 fasta 条数与 `gene_trans_map` 行数相等断言通过。
+
+测试与静态检查：`cargo test --workspace` debug **792 passed / 0 failed**；`ohoutrans-kmer` / `ohoutrans-inchworm` / `ohoutrans` 三 crate release（含 all targets）**369 passed / 0 failed**；`cargo check --workspace --all-targets` 零编译警告，新增代码无新 clippy 警告。

@@ -469,7 +469,6 @@ mod tests {
     /// prune_some_kmers(KmerCounter) 的非零计数多重集一致。
     #[test]
     fn prune_narrow_parity_with_wide() {
-        use crate::counter_sync::NarrowCounter128;
         use crate::irke::{prune_some_kmers, prune_some_kmers_narrow};
         for ds in [false, true] {
             let seqs: &[&[u8]] = &[
@@ -506,5 +505,134 @@ mod tests {
             n.sort();
             assert_eq!(w, n, "ds={ds}");
         }
+    }
+}
+
+
+/// IRKE 组装期并发窄目录（分片直通低内存版）：直接接管计数/剪枝后的各分片 `FxHashMap`，
+/// 逐个 move 进 `RwLock`（桶缓冲零拷贝、零额外全表分配），查询/置零按 shard_of 定位分片加锁。
+/// 并发语义与 `SyncKmerCounter128`（DashMap 分片锁、单键惰性置 0、跨键弱一致）一致。
+pub struct SyncShardedNarrow128 {
+    shards: Vec<std::sync::RwLock<FxHashMap<u128, u32>>>,
+    shard_bits: usize,
+    kmer_length: usize,
+    ds_mode: bool,
+    total_keys: usize,
+}
+
+impl SyncShardedNarrow128 {
+    pub fn from_sharded(map: ohoutrans_kmer::counter::ShardedNarrowMap128) -> Self {
+        let ohoutrans_kmer::counter::ShardedNarrowMap128 {
+            tables, shard_bits, kmer_length, ds_mode,
+        } = map;
+        let total_keys: usize = tables.iter().map(|t| t.len()).sum();
+        let shards = tables.into_iter().map(std::sync::RwLock::new).collect();
+        Self { shards, shard_bits, kmer_length, ds_mode, total_keys }
+    }
+
+    #[inline]
+    fn narrow_key(&self, kmer: KmerId) -> u128 {
+        if self.ds_mode {
+            get_ds_kmer_val(kmer, self.kmer_length).lo
+        } else {
+            kmer.lo
+        }
+    }
+
+    /// 非零键 u128 窄快照（两遍扫描精确容量，避免倍增瞬时）。
+    pub fn nonzero_keys_u128(&self) -> Vec<u128> {
+        let mut nz = 0usize;
+        for s in &self.shards {
+            let rl = s.read().unwrap();
+            nz += rl.values().filter(|&&c| c > 0).count();
+        }
+        let mut out = Vec::with_capacity(nz);
+        for s in &self.shards {
+            let rl = s.read().unwrap();
+            for (&k, &c) in rl.iter() {
+                if c > 0 {
+                    out.push(k);
+                }
+            }
+        }
+        out
+    }
+}
+
+impl KmerCatalog for SyncShardedNarrow128 {
+    fn size(&self) -> usize {
+        self.total_keys
+    }
+
+    fn get_kmer_length(&self) -> usize {
+        self.kmer_length
+    }
+
+    fn is_double_stranded(&self) -> bool {
+        self.ds_mode
+    }
+
+    fn get_kmer_count(&self, kmer: KmerId) -> u32 {
+        let key = self.narrow_key(kmer);
+        let idx = ohoutrans_kmer::counter::shard_of(&key, self.shard_bits);
+        self.shards[idx].read().unwrap().get(&key).copied().unwrap_or(0)
+    }
+
+    fn get_kmer_string(&self, kmer: KmerId) -> Vec<u8> {
+        decode_kmer_from_intval(kmer, self.kmer_length)
+    }
+}
+
+impl ConcurrentClearCatalog for SyncShardedNarrow128 {
+    fn clear_kmer_concurrent(&self, kmer: KmerId) {
+        let key = self.narrow_key(kmer);
+        let idx = ohoutrans_kmer::counter::shard_of(&key, self.shard_bits);
+        let mut wl = self.shards[idx].write().unwrap();
+        if let Some(c) = wl.get_mut(&key) {
+            *c = 0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod sharded_sync_tests {
+    use super::*;
+
+    #[test]
+    fn sync_sharded_matches_dashmap_catalog() {
+        let mut narrow: FxHashMap<u128, u32> = FxHashMap::default();
+        for i in 1u128..500u128 {
+            narrow.insert(i.wrapping_mul(0x9E3779B97F4A7C15) & 0xFFFF_FFFF_FFFF, (i % 7) as u32);
+        }
+        let sh = ohoutrans_kmer::counter::ShardedNarrowMap128 {
+            tables: {
+                let mut ts: Vec<FxHashMap<u128, u32>> = (0..(1usize << 9))
+                    .map(|_| FxHashMap::default()).collect();
+                for (&k, &v) in &narrow {
+                    let idx = ohoutrans_kmer::counter::shard_of(&k, 9);
+                    ts[idx].insert(k, v);
+                }
+                ts
+            },
+            shard_bits: 9, kmer_length: 31, ds_mode: true,
+        };
+        let ref_sync = SyncKmerCounter128::from_narrow(narrow.clone(), 31, true);
+        let syn = SyncShardedNarrow128::from_sharded(sh);
+        assert_eq!(syn.size(), ref_sync.size());
+        for &k in narrow.keys() {
+            let kid = KmerId { hi: 0, lo: k };
+            assert_eq!(syn.get_kmer_count(kid), ref_sync.get_kmer_count(kid));
+            assert_eq!(syn.get_kmer_string(kid), ref_sync.get_kmer_string(kid));
+        }
+        // clear 只置 0 不删键，size 不变
+        let sample: Vec<u128> = narrow.keys().take(50).copied().collect();
+        for &k in &sample {
+            syn.clear_kmer_concurrent(KmerId { hi: 0, lo: k });
+        }
+        assert_eq!(syn.size(), ref_sync.size());
+        for &k in &sample {
+            assert_eq!(syn.get_kmer_count(KmerId { hi: 0, lo: k }), 0);
+        }
+        assert_eq!(syn.nonzero_keys_u128().len(), ref_sync.nonzero_keys().len());
     }
 }

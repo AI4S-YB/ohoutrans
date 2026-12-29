@@ -269,7 +269,7 @@ impl<K: RollingKey> ShardBufs<K> {
 /// 键 → 片号: FxHash 高位（canonical 键的顶部位分布偏斜, 散列混合消除;
 /// 低 k 小时键高位恒 0, 散列同样均匀）。
 #[inline]
-fn shard_of<K: std::hash::Hash>(key: &K, shard_bits: usize) -> usize {
+pub fn shard_of<K: std::hash::Hash>(key: &K, shard_bits: usize) -> usize {
     use std::hash::Hasher;
     let mut h = rustc_hash::FxHasher::default();
     key.hash(&mut h);
@@ -302,15 +302,15 @@ pub fn count_fasta_data_of_sharded<K>(
 where
     K: RollingKey + Send,
 {
-    count_fasta_data_sharded::<K>(
+    let (tables, t_count) = count_shard_tables::<K>(
         data,
         k,
         ds,
         per_thread_capacity,
         COUNT_SHARD_BITS,
         count_flush_keys_for::<K>(),
-        1,
-    )
+    );
+    merge_shard_tables(tables, 1, t_count, k, ds)
 }
 
 /// [`count_fasta_data_of_sharded`] 的折叠过滤变体（刀M12, 2026-09-06
@@ -328,15 +328,15 @@ pub fn count_fasta_data_of_sharded_min<K>(
 where
     K: RollingKey + Send,
 {
-    count_fasta_data_sharded::<K>(
+    let (tables, t_count) = count_shard_tables::<K>(
         data,
         k,
         ds,
         per_thread_capacity,
         COUNT_SHARD_BITS,
         count_flush_keys_for::<K>(),
-        fold_min,
-    )
+    );
+    merge_shard_tables(tables, fold_min, t_count, k, ds)
 }
 
 /// 并行计数泛型核心（局部表+reduce, jellyfish 同型策略）: rayon 按记录
@@ -403,15 +403,14 @@ where
 
 /// 分片计数实现（flush_keys 参数化供测试强制多轮冲刷; fold_min = 终点
 /// 折叠的计数下限——1 即无过滤, 与全量折叠+retain_min(min) 恒等）。
-fn count_fasta_data_sharded<K>(
+fn count_shard_tables<K>(
     data: &[u8],
     k: usize,
     ds: bool,
     per_thread_capacity: usize,
     shard_bits: usize,
     flush_keys: usize,
-    fold_min: u32,
-) -> FxHashMap<K, u32>
+) -> (Vec<FxHashMap<K, u32>>, std::time::Duration)
 where
     K: RollingKey + Send,
 {
@@ -473,17 +472,32 @@ where
         buf.flush_into(&tables);
     }
     let t_count = t0.elapsed();
+    // 计数线程已全部结束：去掉 Mutex 包装直接保留各分片 FxHashMap（片间键不交，免合并拷贝）
+    let plain_tables: Vec<FxHashMap<K, u32>> =
+        tables.into_iter().map(|m| m.into_inner().unwrap()).collect();
+    (plain_tables, t_count)
+}
 
+fn merge_shard_tables<K>(
+    tables: Vec<FxHashMap<K, u32>>,
+    fold_min: u32,
+    t_count: std::time::Duration,
+    k: usize,
+    ds: bool,
+) -> FxHashMap<K, u32>
+where
+    K: RollingKey,
+{
     let t1 = std::time::Instant::now();
     // 终点折叠: 片间键不交（分片由键哈希决定）→ 每键恰好一次插入;
     // 容量按全量预留（pow2 对齐下与过滤后实际差异通常落同一桶数档）。
     // fold_min > 1 时只落达限键——与全量折叠后 retain_min(fold_min) 恒等
     // （刀M12: 过滤谓词同、多重集同; 输出表免为被滤键付容量）。
-    let total: usize = tables.iter().map(|t| t.lock().unwrap().len()).sum();
+    let total: usize = tables.iter().map(|t| t.len()).sum();
     let mut out = FxHashMap::with_capacity_and_hasher(total, Default::default());
     let mut kept = 0usize;
     for t in tables {
-        for (key, cnt) in t.into_inner().unwrap() {
+        for (key, cnt) in t {
             if cnt >= fold_min {
                 out.insert(key, cnt);
                 kept += 1;
@@ -508,6 +522,25 @@ where
         }
     }
     out
+}
+
+#[cfg(test)]
+fn count_fasta_data_sharded<K>(
+    data: &[u8],
+    k: usize,
+    ds: bool,
+    per_thread_capacity: usize,
+    shard_bits: usize,
+    flush_keys: usize,
+    fold_min: u32,
+) -> FxHashMap<K, u32>
+where
+    K: RollingKey + Send,
+{
+    let (tables, t_count) = count_shard_tables::<K>(
+        data, k, ds, per_thread_capacity, shard_bits, flush_keys,
+    );
+    merge_shard_tables(tables, fold_min, t_count, k, ds)
 }
 
 /// 窄键表 → CountMap（KmerId）一次性 widen（压时间战役 2026-09-04 刀1）:
@@ -1125,5 +1158,242 @@ mod trusted_inject_tests {
         assert_eq!(m[&key("AC")], 1);
         assert_eq!(m[&key("CG")], 1);
         assert_eq!(m[&key("TT")], 1);
+    }
+}
+
+
+/// 分片直通的 u128 窄计数表：保留计数的 512 个不交分片 `FxHashMap`，不再合并成第二张全量表。
+/// 键的所属分片恒由 [`shard_of`]（同一 FxHasher 高位）决定，查询/注入/剪枝按同一分片定位即可逐键等价。
+pub struct ShardedNarrowMap128 {
+    pub tables: Vec<FxHashMap<u128, u32>>,
+    pub shard_bits: usize,
+    pub kmer_length: usize,
+    pub ds_mode: bool,
+}
+
+impl ShardedNarrowMap128 {
+    pub fn size(&self) -> usize {
+        self.tables.iter().map(|t| t.len()).sum()
+    }
+
+    #[inline]
+    pub fn shard_index(&self, key: &u128) -> usize {
+        shard_of(key, self.shard_bits)
+    }
+
+    #[inline]
+    pub fn get_u128(&self, key: u128) -> u32 {
+        self.tables[self.shard_index(&key)].get(&key).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn clear_u128(&mut self, key: u128) {
+        let s = self.shard_index(&key);
+        if let Some(c) = self.tables[s].get_mut(&key) {
+            *c = 0;
+        }
+    }
+
+    /// 在测试或校验中摊平为单张 map（生产路径不做此物化，避免双倍表峰值）。
+    pub fn flatten_for_check(&self) -> FxHashMap<u128, u32> {
+        let mut out = FxHashMap::with_capacity_and_hasher(self.size(), Default::default());
+        for t in &self.tables {
+            for (&k, &c) in t.iter() {
+                out.insert(k, c);
+            }
+        }
+        out
+    }
+}
+
+/// `count_fasta_data_layered128` 的分片直通版（k 限 33..=64 管线窄链）：产出键值多重集完全相同，
+/// 但省去终点向全量 `out` 表合并的 `D×2` 瞬时峰值与一次全量哈希插入。
+pub fn count_fasta_data_sharded128(
+    data: &[u8],
+    k: usize,
+    ds: bool,
+    per_thread_capacity: usize,
+) -> ShardedNarrowMap128 {
+    assert!((33..=64).contains(&k), "sharded narrow128 counting requires 33<=k<=64");
+    let (tables, _t_count) = count_shard_tables::<u128>(
+        data,
+        k,
+        ds,
+        per_thread_capacity,
+        COUNT_SHARD_BITS,
+        count_flush_keys_for::<u128>(),
+    );
+    ShardedNarrowMap128 {
+        tables,
+        shard_bits: COUNT_SHARD_BITS,
+        kmer_length: k,
+        ds_mode: ds,
+    }
+}
+
+/// 分片 trusted 注入（presence-only count=1），语义与 `inject_trusted_kmers128` 逐键相同。
+pub fn inject_trusted_sharded128(
+    counts: &mut ShardedNarrowMap128,
+    trusted_fasta: &[u8],
+    k: usize,
+    ds: bool,
+) -> usize {
+    assert_eq!(counts.kmer_length, k);
+    assert_eq!(counts.ds_mode, ds);
+    let mut inserted = 0usize;
+    let (flat, ends) = split_fasta_sequences_flat(trusted_fasta);
+    let mut start = 0usize;
+    for end in ends {
+        let rec = &flat[start..end];
+        start = end;
+        for_each_kmer_of::<u128>(rec, k, ds, |key| {
+            let s = counts.shard_index(&key);
+            if let std::collections::hash_map::Entry::Vacant(e) = counts.tables[s].entry(key) {
+                e.insert(1);
+                inserted += 1;
+            }
+        });
+    }
+    inserted
+}
+
+/// 分片表的 `TRM3` 落盘：记录格式与 `save_counts_bin128` 完全一致（可用既有 `load_counts_bin` 读取），
+/// 仅分片遍历序不同（键不交所以装载后键值映射一致）。
+pub fn save_counts_sharded128(
+    path: &std::path::Path,
+    counts: &ShardedNarrowMap128,
+    k: usize,
+    ds: bool,
+) -> Result<(), ohoutrans_common::error::CommonError> {
+    use std::io::Write;
+    let fh = std::fs::File::create(path)?;
+    let mut w = std::io::BufWriter::with_capacity(1 << 23, fh);
+    w.write_all(b"TRM3")?;
+    w.write_all(&(k as u32).to_le_bytes())?;
+    w.write_all(&[ds as u8])?;
+    let mut kb = [0u8; 32];
+    let mut cb = [0u8; 4];
+    for t in &counts.tables {
+        for (&key, &c) in t.iter() {
+            kb.copy_from_slice(&KmerId { hi: 0, lo: key }.to_le_bytes());
+            w.write_all(&kb)?;
+            cb.copy_from_slice(&c.to_le_bytes());
+            w.write_all(&cb)?;
+        }
+    }
+    w.flush()?;
+    Ok(())
+}
+
+/// `TRM3` 直接流式装载进分片窄表（省掉全量中间 map 与整文件字节缓冲，供断点 resume 使用）。
+pub fn load_counts_sharded128(
+    path: &std::path::Path,
+    k: usize,
+    ds: bool,
+) -> Result<ShardedNarrowMap128, ohoutrans_common::error::CommonError> {
+    use ohoutrans_common::error::CommonError;
+    use std::io::{BufReader, Read};
+    let fh = std::fs::File::open(path)?;
+    let flen = fh.metadata()?.len();
+    if flen < 9 || (flen - 9) % 36 != 0 {
+        return Err(CommonError::Parse(format!("corrupt k-mer table {}: bad length", path.display())));
+    }
+    let n_rec = (flen - 9) / 36;
+    let mut r = BufReader::with_capacity(1 << 23, fh);
+    let mut hdr = [0u8; 9];
+    r.read_exact(&mut hdr)?;
+    if &hdr[..4] != b"TRM3" {
+        return Err(CommonError::Parse(format!("corrupt k-mer table {}: bad header", path.display())));
+    }
+    let k_in = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+    let ds_in = hdr[8] != 0;
+    if k_in != k || ds_in != ds {
+        return Err(CommonError::Parse(format!(
+            "k-mer table {} was built with different k/DS settings", path.display()
+        )));
+    }
+    let shards = 1usize << COUNT_SHARD_BITS;
+    let n_rec_usize = usize::try_from(n_rec).map_err(|_| CommonError::Parse("too many records".into()))?;
+    let per_shard = (n_rec_usize / shards).max(64);
+    let mut tables: Vec<FxHashMap<u128, u32>> = (0..shards)
+        .map(|_| FxHashMap::with_capacity_and_hasher(per_shard, Default::default()))
+        .collect();
+    let mut rec = [0u8; 36];
+    for _ in 0..n_rec {
+        r.read_exact(&mut rec)?;
+        let key = u128::from_le_bytes(rec[0..16].try_into().unwrap());
+        let c = u32::from_le_bytes(rec[32..36].try_into().unwrap());
+        let s = shard_of(&key, COUNT_SHARD_BITS);
+        tables[s].insert(key, c);
+    }
+    Ok(ShardedNarrowMap128 {
+        tables,
+        shard_bits: COUNT_SHARD_BITS,
+        kmer_length: k,
+        ds_mode: ds,
+    })
+}
+
+#[cfg(test)]
+mod sharded128_tests {
+    use super::*;
+
+    fn sample_fa(n_recs: usize) -> Vec<u8> {
+        let bases = [b'A', b'C', b'G', b'T'];
+        let mut out = Vec::new();
+        for r in 0..n_recs {
+            out.extend_from_slice(format!(">r{}\n", r).as_bytes());
+            for j in 0..160usize {
+                // 强重复序列段制造高计数键，混合唯一段制造单例键
+                let b = if r % 3 == 0 { bases[(j / 3 + r) % 4] } else { bases[(r * 17 + j * 7) % 4] };
+                out.push(b);
+            }
+            out.push(b'N');
+            out.extend_from_slice(b"ACGTACGTACGT\n");
+        }
+        out
+    }
+
+    #[test]
+    fn sharded_count_matches_layered_and_trm3_compatible() {
+        for &ds in &[true, false] {
+            let fa = sample_fa(3000);
+            let k = 35usize;
+            let sh = count_fasta_data_sharded128(&fa, k, ds, 4096);
+            let flat = count_fasta_data_layered128(&fa, k, ds, 4096).unwrap();
+            let fl = sh.flatten_for_check();
+            assert_eq!(fl.len(), flat.len());
+            for (&key, &c) in &fl {
+                assert_eq!(flat.get(&key).copied().unwrap_or(0), c);
+            }
+            assert_eq!(sh.size(), flat.len());
+
+            let dir = std::env::temp_dir().join(format!("oh_sh128_{}_{}", std::process::id(), ds as u8));
+            std::fs::create_dir_all(&dir).unwrap();
+            let p1 = dir.join("a.bin");
+            save_counts_sharded128(&p1, &sh, k, ds).unwrap();
+            // 既有单表 load_counts_bin 也能原样读
+            let back_wide = load_counts_bin(&p1, k, ds).unwrap();
+            assert_eq!(back_wide.len(), flat.len());
+            for (&kk, &c) in &flat {
+                assert_eq!(back_wide.get(&KmerId { hi: 0, lo: kk }).copied().unwrap_or(0), c);
+            }
+            let back_sh = load_counts_sharded128(&p1, k, ds).unwrap();
+            assert_eq!(back_sh.flatten_for_check(), flat);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn sharded_trusted_inject_matches_narrow() {
+        let fa = sample_fa(1500);
+        let trusted = sample_fa(40);
+        let k = 40usize;
+        let mut a = count_fasta_data_sharded128(&fa, k, true, 2048);
+        let mut b = count_fasta_data_layered128(&fa, k, true, 2048).unwrap();
+        let ia = inject_trusted_sharded128(&mut a, &trusted, k, true);
+        let ib = inject_trusted_kmers128(&mut b, &trusted, k, true);
+        assert_eq!(ia, ib);
+        assert_eq!(a.flatten_for_check(), b);
     }
 }
