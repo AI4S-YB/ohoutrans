@@ -206,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "ohoutrans"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "flate2",
  "libc",
@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "ohoutrans-butterfly"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "mimalloc",
  "ohoutrans-common",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "ohoutrans-chrysalis"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "mimalloc",
  "ohoutrans-common",
@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "ohoutrans-common"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "flate2",
  "thiserror",
@@ -253,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "ohoutrans-inchworm"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "dashmap",
  "mimalloc",
@@ -265,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "ohoutrans-kmer"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "mimalloc",
  "ohoutrans-common",
@@ -437,7 +437,7 @@ checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
 name = "xtask"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "flate2",
  "ohoutrans-butterfly",

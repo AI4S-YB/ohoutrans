@@ -187,7 +187,7 @@ Do not combine regroup tuning flags with `--no-regroup` (ignored with a warning 
 
 ## 4. Capability Changes (Version History)
 
-### Current mainline (main branch, after v0.7.0, no new tag yet)
+### Current mainline (main branch, v0.8.0)
 
 - **Project and output renaming**: binary, crates, and default output suffixes are now `ohoutrans` (`*.ohoutrans.fasta`, `*.ohoutrans.principal.fa`, replacing `.Trinity.*`). **Update hardcoded legacy paths** (v0.7.0 and earlier tagged binaries still write `.Trinity.*` names).
 - **One-command Conda setup and CLI self-checks**: added `environment.yml` and `scripts/install_conda.sh` (with `--cn-mirror`); all release binaries support `--help` / `--version` with strict flag validation.
@@ -201,6 +201,7 @@ Do not combine regroup tuning flags with `--no-regroup` (ignored with a warning 
 
 | Tag | Date | Main capability changes |
 |---|---|---|
+| `v0.8.0` | 2026-12-29 | **Renamed to `ohoutrans` with new reference-guided mode `--ref` (recommended)**: three-channel placement, read recruitment, per-locus assembly, unrecruited rescue, and clean default novel merging give **89.5%–94.0%** BUSCO `C` across four reference tiers (conspecific/close relatives 92.7%–94.0%, cross-genus 89.5%), all above de novo 86.1%; ships `gene_manifest.tsv`, `gene_trans_map`, optional `graph` engine, `.ohoutrans.*` output suffixes, and one-command Conda setup. **Speed and memory**: `--inchworm_cpu` defaults to `--CPU` (~2.14× IRKE speedup at 24 threads), and `33..=64` sharded narrow-key direct counting with zero-copy IRKE catalog cuts peak RSS across counting plus both IRKE rounds from **37.40 GiB to 23.40 GiB (−37.4%)**. |
 | `v0.7.0` | 2026-10-29 | **De-redundancy (`regroup`) ON by default**: family splitting plus raw-read voting for representatives delivers both `principal.fa` and the full set; tunable via `--no-regroup` and friends. (This tagged binary still writes legacy `.Trinity.*` suffixes.) |
 | `v0.6.0` | 2026-09-06 | Multi-k `auto` with confident-contig injection and multi-value k-mer index for read assignment become standard; 256-bit k-mer keys (explicit k up to 127, `auto` top k capped at 63 to protect low-expression recall); major speed/memory improvements and packed component storage to cut NFS small-file overhead. |
 | `v0.5.0` | 2026-09-01 | **Multi-k iterative assembly ON by default** (lower-k contig fragments injected into later rounds); parallelized graph building, read assignment, and zero-copy normalization lift full-length recall well above single-k baselines. |
