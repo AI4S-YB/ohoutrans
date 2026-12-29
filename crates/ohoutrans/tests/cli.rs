@@ -61,7 +61,7 @@ fn args_defaults_and_names() {
     assert_eq!(a.min_kmer_count, 1);
     assert_eq!(a.group_pairs_distance, 500);
     assert_eq!(a.normalize_max_read_cov, 200);
-    assert_eq!(a.inchworm_cpu, 2); // min(6, cpu)
+    assert_eq!(a.inchworm_cpu, 2); // default = cpu
     assert_eq!(a.max_reads_per_graph, 200000);
     assert_eq!(a.bfly_stack_mb, 256);
     assert!(!a.no_normalize_reads);
@@ -119,6 +119,17 @@ fn args_explicit_values_and_comma_lists() {
     assert_eq!(a.bfly_stack_mb, 512);
     assert_eq!(a.max_reads_per_graph, 1000);
     assert!(a.no_cleanup);
+}
+
+#[test]
+fn args_inchworm_cpu_default_follows_cpu_and_explicit_capped() {
+    let argv = |extra: &[&str]| -> Vec<String> {
+        let base = ["--seqType", "fq", "--single", "s.fq", "--CPU", "24", "--max_memory", "2G", "--output", "o"];
+        base.iter().chain(extra.iter()).map(|s| s.to_string()).collect()
+    };
+    assert_eq!(parse_args(&argv(&[])).unwrap().inchworm_cpu, 24);
+    assert_eq!(parse_args(&argv(&["--inchworm_cpu", "12"])).unwrap().inchworm_cpu, 12);
+    assert_eq!(parse_args(&argv(&["--inchworm_cpu", "64"])).unwrap().inchworm_cpu, 24);
 }
 
 #[test]
