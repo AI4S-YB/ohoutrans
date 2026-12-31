@@ -187,7 +187,7 @@ ohoutrans --seqType fq --left R1.fq.gz --right R2.fq.gz \
 
 ## 四、能力的变化（版本迭代）
 
-### 当前主线（main 分支，v0.8.0）
+### 当前主线（main 分支，v0.8.1）
 
 - **项目与产物更名**：二进制、crate 与默认产物后缀统一为 `ohoutrans`（如 `*.ohoutrans.fasta` / `*.ohoutrans.principal.fa`，旧版 `.Trinity.*` 后缀已替换）。**老脚本若写死 `.Trinity.*` 路径需同步改**（v0.7.0 及更早 tag 编译出的二进制仍是旧后缀）。
 - **一键部署与 CLI 自检**：新增 `environment.yml` 与 `scripts/install_conda.sh`（含 `--cn-mirror`），所有发布二进制补齐 `--help` / `--version` 与参数报错校验。
@@ -201,6 +201,7 @@ ohoutrans --seqType fq --left R1.fq.gz --right R2.fq.gz \
 
 | 版本 | 日期 | 核心能力变化 |
 |---|---|---|
+| `v0.8.1` | 2026-12-31 | **线程上限修复**：`--ref` 有参模式的参考锚点索引（`LocusIndex`）与蛋白锚点索引（`ProteinIndex`）构建纳入 `--CPU` 局部 rayon 池（`pool.install`），避免触发 rayon 默认全局池按物理核数（如 128）初始化 worker 并常驻到进程退出、导致进程线程数远超 `--CPU`；默认输出序列与结果保持不变。 |
 | `v0.8.0` | 2026-12-29 | **更名 `ohoutrans` 并新增参考引导有参模式 `--ref`（推荐）**：三通道定位 + reads 招募 + 局部位点组装 + 未招募救援 + 干净 novel 默认并入，四档参考 BUSCO `C` 达 **89.5%–94.0%**（本种/近缘 92.7%–94.0%，跨属 89.5%），全部高于纯无参 86.1%，附 `gene_manifest.tsv` / `gene_trans_map` 与可选 `graph` 引擎；产物后缀改为 `.ohoutrans.*`，提供 Conda 一键部署。**性能与内存**：`--inchworm_cpu` 默认跟随 `--CPU`（24 线程 IRKE 提速约 2.14×），`33..=64` 分片窄表直通计数与零拷贝 IRKE 目录使前端计数+两轮 IRKE 峰值 RSS 从 **37.40 GiB 降至 23.40 GiB（−37.4%）**。 |
 | `v0.7.0` | 2026-10-29 | **去冗余交付链 `regroup` 默认开启**：按家族拆分、原始 reads 投票选代表，同时交付 `principal.fa`（代表集）与全集；支持 `--no-regroup` 等调档。（此 tag 二进制输出后缀仍是旧的 `.Trinity.*`） |
 | `v0.6.0` | 2026-09-06 | 多 k `auto` + 可信片段注入成为默认链，reads 归属多值 k-mer 索引默认开启；k-mer 键位宽扩到 256 bit（显式 k 支持到 127，`auto` 顶 k 钳制在 63 保护低表达召回）；分阶段大提速与峰值内存大幅下降、组件结果打包存储降低 NFS 碎文件压力。 |
