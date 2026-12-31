@@ -210,9 +210,11 @@ pub fn run_guided(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
         build_catalog(ref_fasta, args.gff.as_deref(), args.ref_gene_map.as_deref(), args.guided_seed_k)
     })?;
     let n_loci = catalog.loci.len();
-    let locus_index = LocusIndex::build(&catalog, args.guided_seed_k);
+    // 所有并行索引构建必须包在 pool.install 内：否则 par_iter 会落到 rayon 默认全局池，
+    // 在本机初始化 num_cpus（如 128）个 worker 并常驻到进程退出，违反 --CPU 限制。
+    let locus_index = pool.install(|| LocusIndex::build(&catalog, args.guided_seed_k));
     let protein_index = if args.guided_protein_k >= 2 {
-        Some(ProteinIndex::build(&catalog, args.guided_protein_k))
+        Some(pool.install(|| ProteinIndex::build(&catalog, args.guided_protein_k)))
     } else {
         None
     };
