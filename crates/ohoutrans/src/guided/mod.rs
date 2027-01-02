@@ -899,7 +899,7 @@ pub fn run_guided(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
 
     // 6e. regroup（默认开，--no-regroup 零副作用）
     maybe_regroup(&final_fa, args, &guided_dir)?;
-    // 6f. 内置 ORF 预测（TransDecoder_rs 轻量版；默认开）+ --ref 参考蛋白 miniprot polish
+    // 6f. 内置纯 Rust ORF 预测（默认开）+ --ref 参考蛋白 miniprot polish
     let ref_prots_orf: Vec<(&str, &[u8])> = if args.orf && args.orf_polish {
         catalog
             .loci

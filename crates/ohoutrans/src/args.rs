@@ -106,7 +106,7 @@ pub struct OhoutransArgs {
     pub max_reads_per_graph: u64,
     /// 收尾不删中间文件。
     pub no_cleanup: bool,
-    /// 内置 ORF 预测（TransDecoder_rs 轻量版）默认开；`--no-orf` 关闭。
+    /// 内置纯 Rust ORF 预测默认开；`--no-orf` 关闭。
     pub orf: bool,
     /// `--orf-min-aa <N>` 最短 ORF 蛋白长度（默认 100；TransDecoder LongOrfs -m 口径）。
     pub orf_min_aa: usize,
@@ -394,7 +394,7 @@ pub fn help_text() -> String {
          \x20 (with --ref also writes sample.ohoutrans.gene_manifest.tsv [status: full >=90% exonic\n\
          \x20  coverage / partial / missing], sample.ohoutrans.placements.tsv, sample.ohoutrans.novel.fa)\n\
 \n\
-         Built-in ORF prediction (TransDecoder_rs lightweight, ON by default):\n\
+         Built-in pure-Rust ORF prediction (ON by default):\n\
          \x20 --no-orf                    Disable longest-transcript + selected coding transcript + ORF outputs\n\
          \x20 --orf-min-aa <N>            Minimum ORF protein length (default: 100; TransDecoder LongOrfs -m convention)\n\
          \x20 --orf-complete-only         Keep only complete ATG..stop ORFs (default: allow partial/internal ORFs)\n\

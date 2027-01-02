@@ -1,4 +1,4 @@
-//! 内置纯 Rust ORF 预测（TransDecoder_rs 轻量版）：每基因最长转录本 + 最长转录本最长 ORF。
+//! 内置纯 Rust ORF 预测：每基因最长转录本 + 编码代表转录本 + 最长 ORF（含 --ref 参考蛋白 polish）。
 //!
 //! 默认在 ohoutrans 写主 fasta / gene_trans_map 后自动运行（`--orf` 默认开，`--no-orf` 关闭），
 //! 产物（与主输出同目录、同前缀 `<stem>`，其中 `<stem>` 是 `<out>.ohoutrans`）：
@@ -8,7 +8,7 @@
 //! - `<stem>.orf.gff3`          在转录本序列坐标系上的 gene/mRNA/exon/CDS（CDS 标 partial 属性）
 //! - `<stem>.orf.tsv`           每基因一行审计表（gene/transcript/长度/ORF 类型/坐标/长度）
 //!
-//! ORF 规则与 TransDecoder LongOrfs (`Longest_orf.pm`, `-m` 默认 100) 保持一致：
+//! ORF 枚举口径与 TransDecoder LongOrfs (`Longest_orf.pm`, `-m` 默认 100) 兼容用于对照：
 //! - 正反两条链 6 个阅读框；
 //! - 允许 5'/3' partial 与 internal stop-to-stop ORF（`--orf-complete-only` 只保留完整 ATG..stop）；
 //! - 每个起始（所有 ATG，加 partial 模式的转录本 5' 端 3 个框位）取同框下一个 stop（含 3' 端 partial 哨兵），

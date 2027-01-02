@@ -1,6 +1,6 @@
-# 内置 ORF 预测（TransDecoder_rs 轻量版，默认跨 isoform 选最优编码转录本）
+# 内置纯 Rust ORF 预测（默认跨 isoform 选最优编码转录本 + 参考蛋白 polish）
 
-ohoutrans 默认内置纯 Rust 的转录本 ORF 预测阶段（`--orf` 默认开启），不依赖 Perl / TransDecoder / 外部工具。每次主流程完成并写出 `<out>.ohoutrans.fasta` 与 `<out>.ohoutrans.fasta.gene_trans_map` 后，自动生成以下文件（同目录同前缀 `<stem>`，其中 `<stem>` 为 `<out>.ohoutrans`）：
+ohoutrans 原生内置完整纯 Rust 转录本 ORF 预测阶段（`--orf` 默认开启），不依赖 Perl / TransDecoder / 外部预测器；完整实现 6 框 ORF 枚举、跨 isoform 编码代表选优与 `--ref` 参考蛋白 polish。每次主流程完成并写出 `<out>.ohoutrans.fasta` 与 `<out>.ohoutrans.fasta.gene_trans_map` 后，自动生成以下文件（同目录同前缀 `<stem>`，其中 `<stem>` 为 `<out>.ohoutrans`）：
 
 | 文件 | 内容 |
 |---|---|
