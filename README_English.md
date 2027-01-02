@@ -100,6 +100,11 @@ With `--output /data/sample`, results are written in `/data/` prefixed with `sam
 | `sample.ohoutrans.fasta` | **Full transcript set (no de-redundancy)**: all isoforms and candidates. Use for quantification and alternative splicing; in guided mode records are named `<gene_id>_i1`, `<gene_id>_i2`, … |
 | `sample.ohoutrans.family_map` | Two-column TSV: `family_id<TAB>transcript_name`; `principal.fa` headers start with the family ID |
 | `sample.ohoutrans.fasta.gene_trans_map` | Two-column TSV: `gene_id<TAB>transcript_name`, ready for downstream tools such as `regroup` |
+| `sample.ohoutrans.longest.fa` | **Longest transcript per gene** (built-in ORF stage, ON by default; grouped by `gene_trans_map` gene_id, ties by transcript name) |
+| `sample.ohoutrans.orf.pep.fa` | Longest ORF protein per gene (terminal `*` removed) |
+| `sample.ohoutrans.orf.cds.fa` | Longest ORF CDS nucleotide per gene (coding orientation; complete ORFs include terminal stop codon) |
+| `sample.ohoutrans.orf.gff3` | `gene`/`mRNA`/`exon`/`CDS` on transcript sequences (partial CDS flagged `5_prime_partial`/`3_prime_partial`) |
+| `sample.ohoutrans.orf.tsv` | Per-gene ORF audit table (lengths/type/strand/coordinates/protein_len/start&stop) |
 
 - With `--no-regroup`: only `.ohoutrans.fasta` and `.ohoutrans.fasta.gene_trans_map` are produced.
 - **Extra guided-mode sidecars** (prefixed with `sample.ohoutrans.`):
@@ -126,7 +131,16 @@ Key takeaways:
 - **Cross-genus `--ref` is competitive and highly complementary to de novo**: cross-genus `C` is **89.5%** (`S` 86.1% matches de novo, `F` 3.9% is well below de novo's 7.6%; `D` 3.4% and `M` 6.6% are slightly above de novo's 2.0% / 6.3%), with protein `id95` **77.14%** and BAM-supported `id95` **89.45%** (cross-genus `C/D/F/M` integers are identical to the previous release under the new overlap filter).
 - **Complementarity and structure**: de novo and conspecific `--ref` complementarity improves further (50 unique to de novo, 164 unique to `--ref`, **union 1,554 / 96.3%**). Cross-genus `--ref` is also highly complementary to de novo (**154** unique complete in cross-genus `--ref`, **99** in de novo, **union 1,544 / 95.7%**). Conspecific exact reference-intron-chain share is **31.19%** (still above StringTie's 30.41%). Because longest sets now include filtered novel genes on all tiers, longest-set sizes are 23.4k–25.5k with N50 1,876–1,989 bp (natural sample length distribution). All four rows are cross-checked against both BUSCO JSON and `full_table.tsv`; mechanisms and ablations are in section 10 of [`docs/guided-benchmark.md`](docs/guided-benchmark.md).
 
-### 2.5 Downstream annotation: transcript polish + CDS boundary rescue (recommended defaults)
+### 2.5 Built-in ORF prediction (ON by default, TransDecoder_rs lightweight)
+
+A pure-Rust ORF stage is built into every run: it writes `<stem>.longest.fa`, `.orf.pep.fa`, `.orf.cds.fa`, `.orf.gff3`, and `.orf.tsv` without Perl TransDecoder, ANNEVO, or extra dependencies.
+
+- Rules follow TransDecoder LongOrfs: 6 reading frames on both strands, partial/internal stop-to-stop ORFs allowed by default, default `--orf-min-aa 100` (same `-m` convention), longest transcript per gene and longest ORF per transcript;
+- Flags: `--no-orf`, `--orf-min-aa <N>`, `--orf-complete-only` (complete ATG..stop only);
+- Validation (`embryophyta_odb10` protein BUSCO): brap 46MB / 34,671 transcripts runs in ~**0.5s** (Perl TransDecoder.LongOrfs ~55s, ~100×), matching Perl TD BUSCO on raw longest transcripts (brap 80.2% / chir 60.0%) and on polished transcripts (91.8% / 88.8%); protein sequences match Perl TD per-gene longest ORFs >99.96% (only same-length tie differences);
+- Note: this is a LongOrfs-equivalent longest-ORF predictor (no Pfam filtering); partial ORFs are flagged in GFF/TSV. Full rules/outputs/validation: [`docs/orf-prediction.md`](docs/orf-prediction.md).
+
+### 2.6 Downstream annotation: transcript polish + CDS boundary rescue (recommended defaults)
 
 > If you will run protein-coding annotation (e.g. ANNEVO) or protein BUSCO on ohoutrans transcripts, run the bundled post-processing scripts first. Raw outputs are preserved and every edit is auditable.
 
@@ -144,7 +158,7 @@ python3 scripts/rescue_cds.py --fasta polished.fa --gff predictions.gff \
 
 Caveats: `miniprot` 0.18 is the recommended external tool; G-token insertions choose a codon encoding the reference AA, so validate edits against reads for distant references/release use, and keep partial CDS flagged.
 
-### 2.6 Resume and common pitfalls
+### 2.7 Resume and common pitfalls
 
 - **Resume**: re-run the same command with the **same `--output`** (and **same `--scratch`** if you set one). Completed stages with `.ok` markers are skipped. `.ok` markers **do not check parameter changes** — use a fresh `--output` or remove stale checkpoints/intermediates when changing inputs or upstream settings (guided mode guards against mixing different `--ref`/`--gff`; recomputing rescue or local assembly reuses upstream placement and `bins/`).
 - **Prefer an explicit `--scratch` on a real disk**: by default intermediates go under `${TMPDIR:-/tmp}` in a hash-named directory. If `/tmp` is tmpfs (RAM-backed), tens of GB of intermediates can trigger OOM. When you pass `--scratch` explicitly, ohoutrans trusts it (no space pre-check or automatic fallback directory).
@@ -207,6 +221,7 @@ Do not combine regroup tuning flags with `--no-regroup` (ignored with a warning 
 
 ### Current mainline (main branch, v0.8.1)
 
+- **Built-in pure-Rust ORF prediction (TransDecoder_rs lightweight, ON by default)**: every run writes per-gene longest transcript plus longest-ORF protein/CDS/GFF/audit files (`.longest.fa`, `.orf.pep.fa`, `.orf.cds.fa`, `.orf.gff3`, `.orf.tsv`), aligned with TransDecoder LongOrfs 6-frame/partial-ORF rules; brap 34,671 transcripts take ~0.5s vs Perl TD ~55s (~100×), with identical protein BUSCO levels (raw 80.2/60.0%, polished 91.8/88.8% on brap/chir). Details: [`docs/orf-prediction.md`](docs/orf-prediction.md).
 - **Downstream transcript polish and CDS boundary rescue scripts (recommended defaults)**: added `scripts/polish_transcripts.py` (reference-protein miniprot cs nucleotide-level 1-2 bp frameshift repair plus default removal of retained short introns >=20 bp) and `scripts/rescue_cds.py` (ANNEVO GFF boundary rescue, partial ORFs allowed and flagged by default). Conspecific-reference + ohoutrans protein BUSCO rises from 88.0% to **92.6%** on brap and from 83.6% to **89.6%** on chir versus raw ANNEVO; see [`docs/transcript-polish.md`](docs/transcript-polish.md).
 - **Project and output renaming**: binary, crates, and default output suffixes are now `ohoutrans` (`*.ohoutrans.fasta`, `*.ohoutrans.principal.fa`, replacing `.Trinity.*`). **Update hardcoded legacy paths** (v0.7.0 and earlier tagged binaries still write `.Trinity.*` names).
 - **One-command Conda setup and CLI self-checks**: added `environment.yml` and `scripts/install_conda.sh` (with `--cn-mirror`); all release binaries support `--help` / `--version` with strict flag validation.

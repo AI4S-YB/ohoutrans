@@ -25,7 +25,7 @@ cp README.md README_English.md "$DIST/"
 cp docs/implementation-map.md docs/benchmarks.md docs/backlog.md docs/opt-log.md \
    docs/architecture-discovery.md \
    docs/athaliana-benchmark.md docs/athaliana-benchmark-hd.md \
-   docs/rep10-report.md docs/transcript-polish.md "$DIST/docs/" 2>/dev/null || true
+   docs/rep10-report.md docs/transcript-polish.md docs/orf-prediction.md "$DIST/docs/" 2>/dev/null || true
 cp scripts/polish_transcripts.py scripts/rescue_cds.py "$DIST/scripts/"
 
 cat > "$DIST/VERSION" <<EOF

@@ -106,6 +106,12 @@ pub struct OhoutransArgs {
     pub max_reads_per_graph: u64,
     /// 收尾不删中间文件。
     pub no_cleanup: bool,
+    /// 内置 ORF 预测（TransDecoder_rs 轻量版）默认开；`--no-orf` 关闭。
+    pub orf: bool,
+    /// `--orf-min-aa <N>` 最短 ORF 蛋白长度（默认 100；TransDecoder LongOrfs -m 口径）。
+    pub orf_min_aa: usize,
+    /// `--orf-complete-only` 只保留完整 ATG..stop ORF（默认允许 partial/internal）。
+    pub orf_complete_only: bool,
     /// **Rust 版扩展**: 中间产物（归一化目录、both.fa、mer_counts、inchworm、
     /// chrysalis 整个目录、butterfly 中间物）全部写到 `<scratch>/<output 目录名>/`
     /// 而非 --output 下; 最终 `<output>.ohoutrans.fasta` 与 gene_trans_map 仍落在
@@ -375,8 +381,18 @@ pub fn help_text() -> String {
          \x20 sample.ohoutrans.fasta                   Full transcript set, all isoforms (quantification)\n\
          \x20 sample.ohoutrans.family_map              TSV: family_id <TAB> transcript_name\n\
          \x20 sample.ohoutrans.fasta.gene_trans_map    TSV: gene_id <TAB> transcript_name\n\
+         \x20 sample.ohoutrans.longest.fa              Longest transcript per gene (built-in ORF stage, ON by default)\n\
+         \x20 sample.ohoutrans.orf.pep.fa              Longest ORF protein per gene (terminal stop removed)\n\
+         \x20 sample.ohoutrans.orf.cds.fa              Longest ORF CDS nucleotide per gene\n\
+         \x20 sample.ohoutrans.orf.gff3                Gene/mRNA/exon/CDS GFF3 on transcript sequences\n\
+         \x20 sample.ohoutrans.orf.tsv                 Per-gene ORF audit table (lengths/type/coords/partial flags)\n\
          \x20 (with --ref also writes sample.ohoutrans.gene_manifest.tsv [status: full >=90% exonic\n\
          \x20  coverage / partial / missing], sample.ohoutrans.placements.tsv, sample.ohoutrans.novel.fa)\n\
+\n\
+         Built-in ORF prediction (TransDecoder_rs lightweight, ON by default):\n\
+         \x20 --no-orf                    Disable longest-transcript + longest-ORF outputs\n\
+         \x20 --orf-min-aa <N>            Minimum ORF protein length (default: 100; TransDecoder LongOrfs -m convention)\n\
+         \x20 --orf-complete-only         Keep only complete ATG..stop ORFs (default: allow partial/internal ORFs)\n\
          \n\
          Notes:\n\
          \x20 - Resume: rerun with the same --output (and same --scratch, if given); stages with .ok\n\
@@ -572,6 +588,22 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
     let bfly_stack_mb: usize = cli.uint_flag("--bfly_stack_mb", 256)?;
     let max_reads_per_graph: u64 = cli.uint_flag("--max_reads_per_graph", 200000)?;
     let no_cleanup = cli.bool_flag("--no_cleanup");
+    // 内置 ORF 预测（默认开，--no-orf 关闭；--orf 幂等兼容）
+    let no_orf = cli.bool_flag("--no-orf");
+    let orf_flag = cli.bool_flag("--orf");
+    if no_orf && orf_flag {
+        return Err(CliError::usage(
+            "Error, --no-orf 与 --orf 不能同时给定".to_string(),
+        ));
+    }
+    let orf = !no_orf;
+    let orf_min_aa = cli.uint_flag("--orf-min-aa", 100usize)?;
+    if orf_min_aa == 0 {
+        return Err(CliError::usage(
+            "Error, --orf-min-aa must be >= 1".to_string(),
+        ));
+    }
+    let orf_complete_only = cli.bool_flag("--orf-complete-only");
     let recursive = cli.bool_flag("--recursive");
     let scratch = cli.value_flag("--scratch")?.map(PathBuf::from);
     let path_engine = match cli.value_flag("--path-engine")?.as_deref() {
@@ -1151,6 +1183,9 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
         bfly_stack_mb,
         max_reads_per_graph,
         no_cleanup,
+        orf,
+        orf_min_aa,
+        orf_complete_only,
         scratch,
         recursive,
         path_engine,
@@ -1777,5 +1812,24 @@ mod contig_novel_tests {
         assert!(h.contains("--novel-min-len"));
         assert!(h.contains("--novel-max-main-overlap"));
         assert!(h.contains("--guided-include-novel"));
+    }
+
+    #[test]
+    fn orf_flags_defaults_and_parse() {
+        let a = parse_with(&[]).unwrap();
+        assert!(a.orf);
+        assert_eq!(a.orf_min_aa, 100);
+        assert!(!a.orf_complete_only);
+        let a = parse_with(&["--no-orf"]).unwrap();
+        assert!(!a.orf);
+        let a = parse_with(&["--orf-min-aa", "50", "--orf-complete-only"]).unwrap();
+        assert_eq!(a.orf_min_aa, 50);
+        assert!(a.orf_complete_only);
+        assert!(parse_with(&["--no-orf", "--orf"]).is_err());
+        assert!(parse_with(&["--orf-min-aa", "0"]).is_err());
+        let h = help_text();
+        assert!(h.contains("--no-orf"));
+        assert!(h.contains("--orf-min-aa"));
+        assert!(h.contains("--orf-complete-only"));
     }
 }

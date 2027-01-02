@@ -899,6 +899,8 @@ pub fn run_guided(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
 
     // 6e. regroup（默认开，--no-regroup 零副作用）
     maybe_regroup(&final_fa, args, &guided_dir)?;
+    // 6f. 内置 ORF 预测（TransDecoder_rs 轻量版；默认开）
+    crate::orf::maybe_write_orf_outputs(&final_fa, args)?;
 
     let mp_status = if !args.miniprot {
         "未开启（--no-miniprot）"

@@ -100,6 +100,11 @@ ohoutrans --seqType fq --left R1.fq.gz --right R2.fq.gz \
 | `sample.ohoutrans.fasta` | **全量转录本集（不去冗余）**：保留所有 isoform 与候选。适合建库定量、可变剪接分析；有参模式下记录名为 `<gene_id>_i1`、`<gene_id>_i2`…… |
 | `sample.ohoutrans.family_map` | 两列 TSV：`家族ID<TAB>转录本名`，`principal.fa` 序列名前缀即家族 ID |
 | `sample.ohoutrans.fasta.gene_trans_map` | 两列 TSV：`基因ID<TAB>转录本名`，可直接供下游 `regroup` 等流程使用 |
+| `sample.ohoutrans.longest.fa` | **每基因最长转录本**（内置 ORF 阶段默认产出；按 `gene_trans_map` 的 gene_id 分组、等长按 transcript 名升序） |
+| `sample.ohoutrans.orf.pep.fa` | 最长转录本最长 ORF 的翻译蛋白（默认 `--orf` 开启；不含末端 `*`） |
+| `sample.ohoutrans.orf.cds.fa` | 对应 CDS 核酸（与蛋白同向；complete ORF 含末端 stop 密码子） |
+| `sample.ohoutrans.orf.gff3` | 转录本坐标上的 `gene`/`mRNA`/`exon`/`CDS`（partial CDS 标 `5_prime_partial`/`3_prime_partial`） |
+| `sample.ohoutrans.orf.tsv` | 每基因一行 ORF 审计表（长度/类型/链/坐标/protein_len/start&stop） |
 
 - 加 `--no-regroup`：只产出 `.ohoutrans.fasta` 与 `.ohoutrans.fasta.gene_trans_map` 两个文件。
 - **有参模式额外侧车文件**（都以 `sample.ohoutrans.` 为前缀）：
@@ -126,7 +131,16 @@ ohoutrans --seqType fq --left R1.fq.gz --right R2.fq.gz \
 - **跨属远缘参考 `--ref` 与无参互有胜负、互补更强**：跨属在 Stage 3c 宽松定位与 novel 并入下 `C` 为 **89.5%**（`S` 86.1% 与无参持平、`F` 3.9% 远低于无参 7.6%；`D` 3.4% 与 `M` 6.6% 略高于无参的 2.0% / 6.3%），蛋白 `id95` 达 **77.14%**、BAM 支撑 **89.45%**（本轮重叠过滤下跨属 `C/D/F/M` 整数与上版逐字不变）。
 - **互补性与结构口径**：无参与本种有参完整 BUSCO 互补进一步增强（无参独有 50 个、本种有参独有 164 个，**并集 1,554 / 96.3%**）；跨属有参与无参同样互补（跨属独有完整 **154 个**、无参独有 **99 个**，**并集 1,544 / 95.7%**）。本种精确内含子链占比 **31.19%**（仍高于 StringTie 30.41%）。最长集因默认纳入过滤后的 novel 基因，条数增至 23.4k–25.5k、N50 为 1,876–1,989 bp（原始 contig 长度分布所致，属真实样本序列）。四档经 BUSCO JSON 与 `full_table.tsv` 双重核对，机制与消融取舍见 [`docs/guided-benchmark.md`](docs/guided-benchmark.md) 第十节。
 
-### 5. 下游注释：转录本修复 + CDS 边界救援（推荐默认）
+### 5. 内置 ORF 预测（默认开启，TransDecoder_rs 轻量版）
+
+传统需要外挂 Perl TransDecoder LongOrfs 才能在转录本上产出最长 ORF/蛋白/CDS；ohoutrans 现内置纯 Rust ORF 阶段，默认每次运行都会写出 `<stem>.longest.fa`、`.orf.pep.fa`、`.orf.cds.fa`、`.orf.gff3`、`.orf.tsv`（无需 Perl/ANNEVO/外部依赖）：
+
+- 规则对齐 TransDecoder LongOrfs：正反链 6 框、默认允许 partial/internal stop-to-stop ORF、默认 `--orf-min-aa 100`（与 `-m` 同口径）；每个基因取最长转录本，每个转录本取最长 ORF；
+- 参数：`--no-orf` 关闭、`--orf-min-aa <N>` 调阈值、`--orf-complete-only` 只保留完整 ATG..stop ORF；
+- 实测（embryophyta_odb10 蛋白 BUSCO）：brap 46MB/3.47万转录本约 **0.5s**（Perl TransDecoder LongOrfs 约 55s，~100×），brap/chir 原始最长转录本上 BUSCO 与 Perl TD 一致（80.2% / 60.0%），polished 转录本上 91.8% / 88.8%；蛋白序列与 Perl TD per-gene 最长 ORF 99.96%+ 一致（仅等长 tie 差异）；
+- 注意：这是 LongOrfs 等价的最长 ORF 预测（不做 Pfam 域筛选）；GFF/TSV 会标注 partial。详细规则、验证与产物见 [`docs/orf-prediction.md`](docs/orf-prediction.md)。
+
+### 6. 下游注释：转录本修复 + CDS 边界救援（推荐默认）
 
 > 如果你要把 ohoutrans 转录本进一步做蛋白编码注释（如 ANNEVO）或蛋白 BUSCO，建议先跑仓库自带后处理脚本；不改动原始输出，所有编辑都有审计表。
 
@@ -144,7 +158,7 @@ python3 scripts/rescue_cds.py --fasta polished.fa --gff predictions.gff \
 
 注意：`miniprot` 为推荐外部工具（0.18）；G token 插入按参考蛋白 AA 选密码子补齐，远缘参考/正式发表前建议用 reads 复核编辑，并区分 partial CDS。
 
-### 6. 断点续跑与必避的坑
+### 7. 断点续跑与必避的坑
 
 - **断点续跑**：用**同一个 `--output`**（若指定过 `--scratch` 也用同一个）重跑同一命令，已完成的 `.ok` 阶段直接跳过。`.ok` **不核对参数是否改变**——换了输入或上游参数要换 `--output` 或先删掉旧断点/中间目录（有参切换 `--ref`/`--gff` 有防串保护；有参重算救援或局部组装会自动复用前置定位与 `bins/`）。
 - **`--scratch` 尽量显式给大硬盘目录**：默认在 `${TMPDIR:-/tmp}` 下按输出路径哈希建目录。如果 `/tmp` 是 tmpfs（内存盘），几十 GB 中间文件直接吃内存导致 OOM；显式指定 `--scratch` 后程序不再做空间预检也不自动换目录。
@@ -207,6 +221,7 @@ python3 scripts/rescue_cds.py --fasta polished.fa --gff predictions.gff \
 
 ### 当前主线（main 分支，v0.8.1）
 
+- **内置纯 Rust ORF 预测（TransDecoder_rs 轻量版，默认开启）**：每次运行自动产出每基因最长转录本与最长 ORF 的蛋白/CDS/GFF/审计表（`.longest.fa` / `.orf.pep.fa` / `.orf.cds.fa` / `.orf.gff3` / `.orf.tsv`），对齐 TransDecoder LongOrfs 6 框/partial ORF 规则；brap 34,671 转录本约 0.5s（Perl TD ~55s，~100×），蛋白 BUSCO 与 Perl TD 一致（原始 80.2/60.0%、polish 后 91.8/88.8%，brap/chir）。详见 [`docs/orf-prediction.md`](docs/orf-prediction.md)。
 - **下游转录本修复与 CDS 边界救援脚本（默认推荐）**：新增 `scripts/polish_transcripts.py`（按参考蛋白 `miniprot --trans` 在核酸层修复 1–2bp 移码，默认剪除 ≥20bp 滞留短内含子）与 `scripts/rescue_cds.py`（ANNEVO GFF 边界救援，默认允许并标注 partial ORF）。本种参考 + ohoutrans 蛋白 BUSCO：brap 88.0% → **92.6%**、chir 83.6% → **89.6%**（vs 原始 ANNEVO）；详见 [`docs/transcript-polish.md`](docs/transcript-polish.md)。
 - **项目与产物更名**：二进制、crate 与默认产物后缀统一为 `ohoutrans`（如 `*.ohoutrans.fasta` / `*.ohoutrans.principal.fa`，旧版 `.Trinity.*` 后缀已替换）。**老脚本若写死 `.Trinity.*` 路径需同步改**（v0.7.0 及更早 tag 编译出的二进制仍是旧后缀）。
 - **一键部署与 CLI 自检**：新增 `environment.yml` 与 `scripts/install_conda.sh`（含 `--cn-mirror`），所有发布二进制补齐 `--help` / `--version` 与参数报错校验。

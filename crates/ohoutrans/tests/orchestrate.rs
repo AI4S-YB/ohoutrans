@@ -122,6 +122,24 @@ fn end_to_end_small() {
         assert!(trans.strip_prefix(gene).unwrap().starts_with("_i"));
     }
 
+    // 内置 ORF 默认产物：longest.fa / orf.pep.fa / orf.cds.fa / orf.gff3 / orf.tsv
+    let parent = final_fa.parent().unwrap();
+    for suf in [
+        "longest.fa",
+        "orf.pep.fa",
+        "orf.cds.fa",
+        "orf.gff3",
+        "orf.tsv",
+    ] {
+        let p = parent.join(format!("ohoutrans_out.ohoutrans.{suf}"));
+        assert!(p.is_file(), "missing built-in ORF output: {}", p.display());
+    }
+    let longest = fs::read_to_string(parent.join("ohoutrans_out.ohoutrans.longest.fa")).unwrap();
+    let n_longest = longest.lines().filter(|l| l.starts_with('>')).count();
+    let uniq_genes: std::collections::HashSet<&str> =
+        map_lines.iter().map(|l| l.split('\t').next().unwrap()).collect();
+    assert_eq!(n_longest, uniq_genes.len(), "longest.fa 每基因恰一条");
+
     // .ok / finished 齐全（no_normalize → 无 normalization.ok）——默认 scratch 下
     // 中间产物与 checkpoint 都在 ${TMPDIR:-/tmp}/ohoutrans-<hash>/ 内
     let work = ohoutrans::orchestrate::default_scratch_dir(&outdir);
