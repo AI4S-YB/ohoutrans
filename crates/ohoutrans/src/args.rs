@@ -114,6 +114,8 @@ pub struct OhoutransArgs {
     pub orf_complete_only: bool,
     /// `--orf-longest-transcript` 回退严格“每基因最长转录本->最长 ORF”（默认跨 isoform 选最长 ORF）。
     pub orf_longest_transcript: bool,
+    /// `--orf-polish` / `--no-orf-polish`：`--ref` 模式下是否对编码代表转录本做参考蛋白 miniprot polish（默认开）。
+    pub orf_polish: bool,
     /// **Rust 版扩展**: 中间产物（归一化目录、both.fa、mer_counts、inchworm、
     /// chrysalis 整个目录、butterfly 中间物）全部写到 `<scratch>/<output 目录名>/`
     /// 而非 --output 下; 最终 `<output>.ohoutrans.fasta` 与 gene_trans_map 仍落在
@@ -398,6 +400,8 @@ pub fn help_text() -> String {
          \x20 --orf-complete-only         Keep only complete ATG..stop ORFs (default: allow partial/internal ORFs)\n\
          \x20 --orf-longest-transcript    Restrict ORF search to the longest transcript per gene\n\
          \x20                            (default: evaluate all isoforms and pick the longest-ORF one)\n\
+         \x20 --orf-polish / --no-orf-polish  Reference-protein miniprot polish of selected coding transcripts\n\
+         \x20                            in --ref mode (default ON when miniprot + reference proteins are available)\n\
          \n\
          Notes:\n\
          \x20 - Resume: rerun with the same --output (and same --scratch, if given); stages with .ok\n\
@@ -610,6 +614,14 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
     }
     let orf_complete_only = cli.bool_flag("--orf-complete-only");
     let orf_longest_transcript = cli.bool_flag("--orf-longest-transcript");
+    let no_orf_polish = cli.bool_flag("--no-orf-polish");
+    let orf_polish_flag = cli.bool_flag("--orf-polish");
+    if no_orf_polish && orf_polish_flag {
+        return Err(CliError::usage(
+            "Error, --no-orf-polish 与 --orf-polish 不能同时给定".to_string(),
+        ));
+    }
+    let orf_polish = !no_orf_polish;
     let recursive = cli.bool_flag("--recursive");
     let scratch = cli.value_flag("--scratch")?.map(PathBuf::from);
     let path_engine = match cli.value_flag("--path-engine")?.as_deref() {
@@ -1254,6 +1266,7 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
         orf_min_aa,
         orf_complete_only,
         orf_longest_transcript,
+        orf_polish,
         scratch,
         recursive,
         path_engine,

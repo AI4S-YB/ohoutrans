@@ -5,11 +5,11 @@ ohoutrans 默认内置纯 Rust 的转录本 ORF 预测阶段（`--orf` 默认开
 | 文件 | 内容 |
 |---|---|
 | `<stem>.longest.fa` | 每基因**最长转录本**（按 `gene_trans_map` 的 `gene_id` 分组；等长按 transcript 名升序） |
-| `<stem>.orf.transcripts.fa` | 每基因选中的**编码代表转录本**（默认从全部 isoform 中选最长 ORF 的转录本；无满足阈值 ORF 时回退最长转录本） |
+| `<stem>.orf.transcripts.fa` | 每基因选中的**编码代表转录本**（默认从全部 isoform 中选最长 ORF 的转录本；无满足阈值 ORF 时回退最长转录本；`--ref` 模式下若启用参考蛋白 polish 则为 polish 后序列） |
 | `<stem>.orf.pep.fa` | 编码代表转录本的最长 ORF 翻译蛋白（不含末端 `*`；header 为 transcript 名） |
 | `<stem>.orf.cds.fa` | 对应 CDS 核酸（与蛋白同阅读方向；complete ORF 含末端 stop 密码子） |
 | `<stem>.orf.gff3` | 在转录本序列坐标系上的 `gene`/`mRNA`/`exon`/`CDS`（`seqid = 编码代表 transcript 名`，1-based；partial CDS 标 `5_prime_partial=true` / `3_prime_partial=true`） |
-| `<stem>.orf.tsv` | 每基因一行审计表：`gene_id, transcript_id, transcript_len, n_isoforms, selected_is_longest, orf_status, orf_type, strand, orf_start, orf_end, protein_len, start_codon, stop_codon` |
+| `<stem>.orf.tsv` | 每基因一行审计表：`gene_id, transcript_id, transcript_len, n_isoforms, selected_is_longest, polished, polish_edits, orf_status, orf_type, strand, orf_start, orf_end, protein_len, start_codon, stop_codon` |
 
 ## 参数
 
@@ -17,6 +17,7 @@ ohoutrans 默认内置纯 Rust 的转录本 ORF 预测阶段（`--orf` 默认开
 - `--orf-min-aa <N>`：最短 ORF 长度阈值（默认 `100`，`>=1`；**与 TransDecoder `LongOrfs -m` 同口径**：按 ORF 坐标长度/3 计，complete ORF 的末端 stop 密码子计入 1 个密码子，因此 99 aa 的 complete 蛋白可通过 `-m 100`）
 - `--orf-complete-only`：只保留完整 `ATG..stop` ORF；默认允许 partial/internal stop-to-stop ORF（与 `TransDecoder.LongOrfs` 默认行为一致）
 - `--orf-longest-transcript`：回退为严格“每基因最长转录本 → 其最长 ORF”（不跨 isoform 选优）
+- `--orf-polish` / `--no-orf-polish`：`--ref` 模式下是否对编码代表转录本做参考蛋白 miniprot polish（默认开；需参考蛋白且 PATH/`--miniprot-bin` 可用 miniprot）；de novo 无参考蛋白自动跳过
 
 ## 默认选择规则
 
@@ -26,6 +27,15 @@ ohoutrans 默认内置纯 Rust 的转录本 ORF 预测阶段（`--orf` 默认开
 4. `*.longest.fa` 仍独立输出真正的每基因最长转录本；`*.orf.transcripts.fa` 输出被选中的编码代表转录本，GFF/TSV 与其编号一致。
 
 ORF 枚举本身对齐 TransDecoder `Longest_orf.pm`：正反两条链 6 个阅读框；`starts` = 所有 `ATG`（默认加转录本 5' 端 3 个框位）；`stops` = 全部同框 stop（默认加 3' 端 partial 哨兵）；按 TD `last_delete_pos` 逻辑为每个 start 配对下一个同框 stop，按 `int((abs(start-stop)+1)/3)` 与 `--orf-min-aa` 过滤；每个转录本取蛋白最长 ORF。
+
+### `--ref` 参考蛋白 polish（默认开）
+
+当 `--ref` 模式运行且 miniprot 可用时，默认对选出的编码代表转录本再做一轮纯 Rust 实现的参考蛋白 polish（与 `scripts/polish_transcripts.py` 同一规则）：
+
+- 以参考 `RefCatalog` 的 `ref_protein` 为 query 运行 `miniprot --trans`；解析 PAF `cs:Z`；
+- `F` 移码（`-` 1/2 nt）删除、`G` 移码（`*` 1/2 nt + AA）按 AA 补密码子、`~` 滞留内含子（≥20 bp）剪除；3nt 错配/框内差异不改；无法补成密码子的 G token 保守跳过；
+- 对修复后的序列重新运行 ORF 查找；`orf.transcripts.fa`/`orf.pep.fa`/`orf.cds.fa`/`orf.gff3` 坐标与序列均对应该修复后序列；`longest.fa` 仍保留未 polish 的最长转录本；`orf.tsv` 记录 `polished` / `polish_edits`；
+- 若 miniprot 运行失败则打印 WARNING 并回退到未 polish 的 ORF 输出，不中断主流程。
 
 注意：该阶段只做 **LongOrfs 等价的最长 ORF 预测**，不做 TransDecoder.Predict 的 Pfam 域筛选/保留规则；GFF/TSV 的 partial 标记与 `--orf-complete-only` 可用于按需过滤。
 
@@ -53,6 +63,15 @@ ORF 枚举本身对齐 TransDecoder `Longest_orf.pm`：正反两条链 6 个阅�
 |---|---:|---:|---:|---:|
 | brap | 80.2% | **91.9%** | 89.0% | 92.6% |
 | chir | 60.0% | **89.6%** | 85.1% | 89.6% |
+
+`--ref` 内置参考蛋白 polish 后（brap/chir own-ref；Rust 输出与 `scripts/polish_transcripts.py` Python 结果逐条序列/MD5 完全一致）：
+
+| 物种 | 内置 ORF 默认（无 polish） | **内置 ORF 默认 + `--ref` polish** | 最佳外部流程（polish + ANNEVO + rescue） |
+|---|---:|---:|---:|
+| brap | 91.9% | **92.4%** | 92.6% |
+| chir | 89.6% | **90.5%** | 89.6% |
+
+polish 统计（brap/chir）：brap 修复 1,177 条编码代表转录本 / 1,298 edits（splice 446、F 463、G 389），chir 1,197 tx / 1,343 edits（splice 706、F 214、G 423）；brap 全流程（含 miniprot）约 14.3s、chir 约 8.6s（不含 polish 的纯 Rust ORF 约 2.4s/1.2s）。13 物种均值 93.22%（own）/90.62%（Atha）以上表未 polish 口径测得；polish 会在此基础上进一步提高（brap/chir 已各自 +0.5/+0.9pp）。
 
 - brap 全 fasta 235,069 条 isoform / 34,671 基因约 **2.4s**（节点多线程运行）；chir 121,389 条 isoform / 21,167 基因约 **1.2s**。
 - 候选筛选字段与 partial 标记均在 `orf.tsv` / GFF 中可审计；`selected_non-longest isoform` 数量在 stderr 汇总行输出。

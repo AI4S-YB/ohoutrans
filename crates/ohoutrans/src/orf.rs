@@ -18,6 +18,8 @@
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -25,6 +27,7 @@ use rustc_hash::FxHashMap;
 use ohoutrans_common::error::CommonError;
 
 use crate::args::OhoutransArgs;
+use crate::guided::miniprot::{parse_paf, PafRec};
 use crate::guided::reference::read_fasta_flat;
 
 /// T/C/A/G bit order translation table (same as `guided::reference::codon_aa_index`).
@@ -82,6 +85,259 @@ fn translate(s: &[u8]) -> Vec<u8> {
         aa.push(codon_aa(&s[3 * i..3 * i + 3]));
     }
     aa
+}
+
+/// 参考蛋白 miniprot cs 驱动的转录本 polish（与 scripts/polish_transcripts.py 同一规则）。
+#[derive(Debug, Clone, Copy, Default)]
+struct PolishCounts {
+    edits: usize,
+    splice_del: usize,
+    f_del: usize,
+    g_pre: usize,
+    g_suf: usize,
+}
+
+#[derive(Debug, Clone)]
+enum CsToken {
+    M(usize),
+    S(Vec<u8>, u8),
+    I,
+    D(Vec<u8>),
+    N(usize),
+}
+
+fn parse_cs_tokens(cs: &str) -> Option<Vec<CsToken>> {
+    let b = cs.as_bytes();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    while i < b.len() {
+        let op = b[i];
+        i += 1;
+        match op {
+            b':' => {
+                let st = i;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i == st {
+                    return None;
+                }
+                let n = std::str::from_utf8(&b[st..i]).ok()?.parse::<usize>().ok()?;
+                out.push(CsToken::M(n));
+            }
+            b'*' => {
+                let st = i;
+                while i < b.len() && b[i].is_ascii_lowercase() {
+                    i += 1;
+                }
+                let nt: Vec<u8> = b[st..i].iter().map(|c| c.to_ascii_uppercase()).collect();
+                let st_aa = i;
+                while i < b.len() && b[i].is_ascii_uppercase() {
+                    i += 1;
+                }
+                if nt.is_empty() || i != st_aa + 1 {
+                    return None;
+                }
+                out.push(CsToken::S(nt, b[st_aa].to_ascii_uppercase()));
+            }
+            b'+' => {
+                let st = i;
+                while i < b.len() && b[i].is_ascii_uppercase() {
+                    i += 1;
+                }
+                if i == st {
+                    return None;
+                }
+                out.push(CsToken::I);
+            }
+            b'-' => {
+                let st = i;
+                while i < b.len() && b[i].is_ascii_lowercase() {
+                    i += 1;
+                }
+                if i == st {
+                    return None;
+                }
+                let nt: Vec<u8> = b[st..i].iter().map(|c| c.to_ascii_uppercase()).collect();
+                out.push(CsToken::D(nt));
+            }
+            b'~' => {
+                if i + 2 > b.len() || !b[i].is_ascii_lowercase() || !b[i + 1].is_ascii_lowercase() {
+                    return None;
+                }
+                i += 2;
+                let st = i;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i == st {
+                    return None;
+                }
+                let n = std::str::from_utf8(&b[st..i]).ok()?.parse::<usize>().ok()?;
+                if i + 2 > b.len() || !b[i].is_ascii_lowercase() || !b[i + 1].is_ascii_lowercase() {
+                    return None;
+                }
+                i += 2;
+                out.push(CsToken::N(n));
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn choose_insert_seq(nt_run: &[u8], aa: u8) -> Option<(bool, Vec<u8>)> {
+    let need = 3usize.checked_sub(nt_run.len())?;
+    if need == 1 {
+        for &suf in &[true, false] {
+            for b in b"ACGT" {
+                let mut codon = [0u8; 3];
+                if suf {
+                    codon[0..nt_run.len()].copy_from_slice(nt_run);
+                    codon[nt_run.len()] = *b;
+                } else {
+                    codon[0] = *b;
+                    codon[1..1 + nt_run.len()].copy_from_slice(nt_run);
+                }
+                if codon_aa(&codon) == aa {
+                    return Some((suf, vec![*b]));
+                }
+            }
+        }
+    } else if need == 2 {
+        for &suf in &[true, false] {
+            for b1 in b"ACGT" {
+                for b2 in b"ACGT" {
+                    let mut codon = [0u8; 3];
+                    if suf {
+                        codon[0] = nt_run[0];
+                        codon[1] = *b1;
+                        codon[2] = *b2;
+                    } else {
+                        codon[0] = *b1;
+                        codon[1] = *b2;
+                        codon[2] = nt_run[0];
+                    }
+                    if codon_aa(&codon) == aa {
+                        return Some((suf, vec![*b1, *b2]));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 按 miniprot PAF(cs) 修复单条转录本：F 删除多余 1-2bp、G 补齐密码子、`~` 剪除滞留内含子。
+fn repair_transcript_with_paf(
+    tx: &[u8],
+    r: &PafRec,
+    remove_introns: bool,
+    min_intron_len: usize,
+) -> Option<(Vec<u8>, PolishCounts)> {
+    if r.tstart < 0 || r.tend < 0 || r.tstart > r.tend {
+        return None;
+    }
+    let tstart = r.tstart as usize;
+    let tend = r.tend as usize;
+    if tend > tx.len() {
+        return None;
+    }
+    let view: Vec<u8> = if !r.minus {
+        tx[tstart..tend]
+            .iter()
+            .map(|b| b.to_ascii_uppercase())
+            .collect()
+    } else {
+        revcomp(&tx[tstart..tend])
+    };
+    let cs = r.cs.as_deref()?;
+    let toks = parse_cs_tokens(cs)?;
+    let mut out: Vec<u8> = Vec::with_capacity(view.len());
+    let mut pos = 0usize;
+    let mut last = 0usize;
+    let mut counts = PolishCounts::default();
+    for (idx, tok) in toks.iter().enumerate() {
+        match tok {
+            CsToken::M(n) => {
+                pos = pos.checked_add(3usize.checked_mul(*n)?)?;
+            }
+            CsToken::I => {}
+            CsToken::N(nint) => {
+                if !remove_introns || *nint < min_intron_len || pos + *nint > view.len() {
+                    return None;
+                }
+                out.extend_from_slice(&view[last..pos]);
+                counts.edits += 1;
+                counts.splice_del += 1;
+                pos += *nint;
+                last = pos;
+            }
+            CsToken::S(nts, aa) => {
+                let ln = nts.len();
+                if ln == 0 || pos + ln > view.len() || view[pos..pos + ln] != nts[..] {
+                    return None;
+                }
+                if ln == 3 {
+                    pos += 3;
+                } else if ln < 3 {
+                    if matches!(toks.get(idx + 1), Some(CsToken::N(_))) {
+                        pos += ln;
+                    } else {
+                        let (suf, ins) = choose_insert_seq(nts, *aa)?;
+                        out.extend_from_slice(&view[last..pos]);
+                        if suf {
+                            out.extend_from_slice(nts);
+                            out.extend_from_slice(&ins);
+                            counts.g_suf += 1;
+                        } else {
+                            out.extend_from_slice(&ins);
+                            out.extend_from_slice(nts);
+                            counts.g_pre += 1;
+                        }
+                        counts.edits += 1;
+                        pos += ln;
+                        last = pos;
+                    }
+                } else {
+                    return None;
+                }
+            }
+            CsToken::D(nts) => {
+                let ln = nts.len();
+                if pos + ln > view.len() || view[pos..pos + ln] != nts[..] {
+                    return None;
+                }
+                if ln == 1 || ln == 2 {
+                    let prev_n = idx > 0 && matches!(toks[idx - 1], CsToken::N(_));
+                    if prev_n {
+                        pos += ln;
+                    } else {
+                        out.extend_from_slice(&view[last..pos]);
+                        counts.edits += 1;
+                        counts.f_del += 1;
+                        pos += ln;
+                        last = pos;
+                    }
+                } else {
+                    pos += ln;
+                }
+            }
+        }
+    }
+    if pos != view.len() || counts.edits == 0 {
+        return None;
+    }
+    out.extend_from_slice(&view[last..]);
+    let mut tx_fixed = Vec::with_capacity(tx.len() + out.len());
+    tx_fixed.extend_from_slice(&tx[..tstart]);
+    if r.minus {
+        tx_fixed.extend_from_slice(&revcomp(&out));
+    } else {
+        tx_fixed.extend_from_slice(&out);
+    }
+    tx_fixed.extend_from_slice(&tx[tend..]);
+    Some((tx_fixed, counts))
 }
 
 /// 预测出的最长 ORF（坐标在转录本正向序列上，CDS 1-based inclusive；末位 stop 仅在 complete 时计入 CDS）。
@@ -255,12 +511,35 @@ pub struct OrfSummary {
     pub n_complete: usize,
     pub n_without_orf: usize,
     pub n_selected_not_longest: usize,
+    pub n_polished: usize,
+    pub n_polish_edits: usize,
     pub longest_fa: PathBuf,
     pub transcripts_fa: PathBuf,
     pub pep_fa: PathBuf,
     pub cds_fa: PathBuf,
     pub gff3: PathBuf,
     pub tsv: PathBuf,
+}
+
+/// 参考蛋白 miniprot polish 配置（仅 `--ref` 且找到 miniprot + 参考蛋白时启用）。
+pub struct OrfPolishConfig<'a> {
+    pub miniprot: &'a Path,
+    pub ref_proteins: &'a [(&'a str, &'a [u8])],
+    pub threads: usize,
+    pub remove_introns: bool,
+    pub min_intron_len: usize,
+}
+
+#[derive(Debug, Clone)]
+struct GeneRecord {
+    gene: String,
+    tx_idx: usize,
+    n_isoforms: usize,
+    is_longest: bool,
+    pred: Option<OrfPrediction>,
+    final_seq: Option<Vec<u8>>,
+    polished: bool,
+    polish_edits: usize,
 }
 
 fn read_gene_map(map_path: &Path) -> FxHashMap<String, String> {
@@ -304,6 +583,118 @@ fn orf_rank(p: &OrfPrediction) -> (usize, u8, u8, u8, u8) {
     )
 }
 
+static POLISH_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn run_polish_records(
+    fa: &crate::guided::reference::FlatFasta,
+    tx_names: &[String],
+    records: &mut [GeneRecord],
+    min_aa: usize,
+    complete_only: bool,
+    cfg: &OrfPolishConfig<'_>,
+) -> Result<(usize, PolishCounts), CommonError> {
+    if records.is_empty() || cfg.ref_proteins.is_empty() {
+        return Ok((0, PolishCounts::default()));
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "ohoutrans_orf_polish_{}_{}",
+        std::process::id(),
+        POLISH_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    let res = (|| -> Result<(usize, PolishCounts), CommonError> {
+        let target = dir.join("selected.fa");
+        {
+            let f = File::create(&target)?;
+            let mut w = BufWriter::new(f);
+            for rec in records.iter() {
+                writeln!(w, ">{}", tx_names[rec.tx_idx])?;
+                write_wrapped(&mut w, fa.seq(rec.tx_idx))?;
+            }
+            w.flush()?;
+        }
+        let query = dir.join("ref.faa");
+        {
+            let f = File::create(&query)?;
+            let mut w = BufWriter::new(f);
+            let mut n = 0usize;
+            for (idx, (_id, seq)) in cfg.ref_proteins.iter().enumerate() {
+                if seq.is_empty() {
+                    continue;
+                }
+                writeln!(w, ">R{idx}")?;
+                write_wrapped(&mut w, seq)?;
+                n += 1;
+            }
+            w.flush()?;
+            if n == 0 {
+                return Ok((0, PolishCounts::default()));
+            }
+        }
+        let paf_path = dir.join("mp.paf");
+        let paf_file = File::create(&paf_path)?;
+        let status = Command::new(cfg.miniprot)
+            .arg("-t")
+            .arg(cfg.threads.max(1).to_string())
+            .arg("--trans")
+            .arg(&target)
+            .arg(&query)
+            .stdout(Stdio::from(paf_file))
+            .stderr(Stdio::null())
+            .status()?;
+        if !status.success() {
+            return Err(CommonError::Parse(format!(
+                "ORF polish miniprot failed: {:?}",
+                status.code()
+            )));
+        }
+        let text = fs::read_to_string(&paf_path)?;
+        let pafs = parse_paf(&text)?;
+        let mut best: FxHashMap<String, PafRec> = FxHashMap::default();
+        for r in pafs {
+            let better = match best.get(&r.tname) {
+                None => true,
+                Some(old) => (r.score, r.qe - r.qs) > (old.score, old.qe - old.qs),
+            };
+            if better {
+                best.insert(r.tname.clone(), r);
+            }
+        }
+        let mut n_polished = 0usize;
+        let mut total = PolishCounts::default();
+        for rec in records.iter_mut() {
+            let tx_name = &tx_names[rec.tx_idx];
+            let Some(paf) = best.get(tx_name) else {
+                continue;
+            };
+            let Some((fixed, counts)) = repair_transcript_with_paf(
+                fa.seq(rec.tx_idx),
+                paf,
+                cfg.remove_introns,
+                cfg.min_intron_len,
+            ) else {
+                continue;
+            };
+            // 与 scripts/polish_transcripts.py 一致：参考蛋白对齐判定可修复的移码/滞留内含子直接落盘修复序列，
+            // 再在修复后的转录本上重新求最长 ORF（即使新 ORF 蛋白较短也可能是正确阅读框）。
+            rec.final_seq = Some(fixed);
+            rec.pred = find_best_orf(rec.final_seq.as_deref().unwrap(), min_aa, complete_only);
+            rec.polished = true;
+            rec.polish_edits = counts.edits;
+            n_polished += 1;
+            total.edits += counts.edits;
+            total.splice_del += counts.splice_del;
+            total.f_del += counts.f_del;
+            total.g_pre += counts.g_pre;
+            total.g_suf += counts.g_suf;
+        }
+        Ok((n_polished, total))
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    res
+}
+
 /// 生成内置 ORF 输出（假定 `final_fa` 与 `<final_fa>.gene_trans_map` 已写盘）。
 /// 默认从每个基因的全部 isoform 中选最长 ORF 的编码代表转录本。
 pub fn write_orf_outputs(
@@ -311,15 +702,26 @@ pub fn write_orf_outputs(
     min_aa: usize,
     complete_only: bool,
 ) -> Result<OrfSummary, CommonError> {
-    write_orf_outputs_selection(final_fa, min_aa, complete_only, true)
+    write_orf_outputs_with_polish(final_fa, min_aa, complete_only, true, None)
 }
 
-/// `select_best_isoform=false` 时回退为严格“每基因最长转录本 -> 最长 ORF”。
+/// 严格“最长转录本 -> 最长 ORF”兼容入口（不跨 isoform 选优）。
 pub fn write_orf_outputs_selection(
     final_fa: &Path,
     min_aa: usize,
     complete_only: bool,
     select_best_isoform: bool,
+) -> Result<OrfSummary, CommonError> {
+    write_orf_outputs_with_polish(final_fa, min_aa, complete_only, select_best_isoform, None)
+}
+
+/// 完整入口：可选参考蛋白 miniprot polish。
+pub fn write_orf_outputs_with_polish(
+    final_fa: &Path,
+    min_aa: usize,
+    complete_only: bool,
+    select_best_isoform: bool,
+    polish: Option<OrfPolishConfig<'_>>,
 ) -> Result<OrfSummary, CommonError> {
     let fa = read_fasta_flat(final_fa)?;
     let map_path = final_fa.with_file_name(format!(
@@ -360,13 +762,12 @@ pub fn write_orf_outputs_selection(
         })
         .collect();
 
-    // 每个基因返回: (gene, selected_tx_idx, n_isoforms, selected_is_longest, pred)
     let groups: Vec<(String, Vec<usize>, usize)> = gene_order
         .iter()
         .enumerate()
         .map(|(gi, g)| (g.clone(), gene_txs[g].clone(), longest_indices[gi]))
         .collect();
-    let mut records: Vec<(String, usize, usize, bool, Option<OrfPrediction>)> = groups
+    let mut records: Vec<GeneRecord> = groups
         .par_iter()
         .map(|(gene, idxs, longest)| {
             if select_best_isoform {
@@ -390,18 +791,53 @@ pub fn write_orf_outputs_selection(
                         }
                     }
                 }
-                match best {
-                    Some((p, i)) => (gene.clone(), i, idxs.len(), i == *longest, Some(p)),
-                    None => (gene.clone(), *longest, idxs.len(), true, None),
+                let (tx_idx, pred) = match best {
+                    Some((p, i)) => (i, Some(p)),
+                    None => (*longest, None),
+                };
+                GeneRecord {
+                    gene: gene.clone(),
+                    tx_idx,
+                    n_isoforms: idxs.len(),
+                    is_longest: tx_idx == *longest,
+                    pred,
+                    final_seq: None,
+                    polished: false,
+                    polish_edits: 0,
                 }
             } else {
                 let i = *longest;
                 let p = find_best_orf(fa.seq(i), min_aa, complete_only);
-                (gene.clone(), i, idxs.len(), true, p)
+                GeneRecord {
+                    gene: gene.clone(),
+                    tx_idx: i,
+                    n_isoforms: idxs.len(),
+                    is_longest: true,
+                    pred: p,
+                    final_seq: None,
+                    polished: false,
+                    polish_edits: 0,
+                }
             }
         })
         .collect();
-    records.sort_by_key(|r| r.1);
+    records.sort_by_key(|r| r.tx_idx);
+
+    let mut n_polished = 0usize;
+    let mut polish_counts = PolishCounts::default();
+    if let Some(cfg) = polish {
+        match run_polish_records(&fa, &tx_names, &mut records, min_aa, complete_only, &cfg) {
+            Ok((np, pc)) => {
+                n_polished = np;
+                polish_counts = pc;
+            }
+            Err(e) => {
+                eprintln!(
+                    "WARNING: 参考蛋白 transcript polish 失败，保留未 polish 的 ORF 输出: {e}"
+                );
+            }
+        }
+    }
 
     let final_name = final_fa
         .file_name()
@@ -419,7 +855,6 @@ pub fn write_orf_outputs_selection(
     let gff3 = parent.join(format!("{stem}.orf.gff3"));
     let tsv = parent.join(format!("{stem}.orf.tsv"));
 
-    // 1) 每基因真正最长转录本（按主 fasta 顺序）
     {
         let mut sorted_longest = longest_indices.clone();
         sorted_longest.sort_unstable();
@@ -431,59 +866,61 @@ pub fn write_orf_outputs_selection(
         }
         w.flush()?;
     }
-    // 2) 选中的编码代表转录本（默认最长 ORF isoform；无 ORF 时回退最长转录本）
     {
         let f = File::create(&transcripts_fa)?;
         let mut w = BufWriter::new(f);
         for rec in &records {
-            let i = rec.1;
-            writeln!(w, ">{}", tx_names[i])?;
-            write_wrapped(&mut w, fa.seq(i))?;
+            let seq = rec
+                .final_seq
+                .as_deref()
+                .unwrap_or_else(|| fa.seq(rec.tx_idx));
+            writeln!(w, ">{}", tx_names[rec.tx_idx])?;
+            write_wrapped(&mut w, seq)?;
         }
         w.flush()?;
     }
-    // 3) 蛋白
     let mut n_with_orf = 0usize;
     let mut n_complete = 0usize;
     {
         let f = File::create(&pep_fa)?;
         let mut w = BufWriter::new(f);
         for rec in &records {
-            if let Some(p) = &rec.4 {
-                writeln!(w, ">{}", tx_names[rec.1])?;
+            if let Some(p) = &rec.pred {
+                writeln!(w, ">{}", tx_names[rec.tx_idx])?;
                 write_wrapped(&mut w, &p.protein)?;
             }
         }
         w.flush()?;
     }
-    // 4) CDS
     {
         let f = File::create(&cds_fa)?;
         let mut w = BufWriter::new(f);
         for rec in &records {
-            if let Some(p) = &rec.4 {
-                writeln!(w, ">{}", tx_names[rec.1])?;
+            if let Some(p) = &rec.pred {
+                writeln!(w, ">{}", tx_names[rec.tx_idx])?;
                 write_wrapped(&mut w, &p.cds)?;
             }
         }
         w.flush()?;
     }
-    // 5) GFF3
     {
         let f = File::create(&gff3)?;
         let mut w = BufWriter::new(f);
         w.write_all(b"##gff-version 3\n")?;
         w.write_all(b"# ohoutrans built-in ORF predictions on transcript sequences (seqid = transcript ID; 1-based inclusive)\n")?;
         for rec in &records {
-            let Some(p) = &rec.4 else { continue };
+            let Some(p) = &rec.pred else { continue };
             n_with_orf += 1;
             if p.is_complete() {
                 n_complete += 1;
             }
-            let i = rec.1;
-            let tx = &tx_names[i];
-            let gene = &rec.0;
-            let tx_len = fa.seq(i).len();
+            let tx = &tx_names[rec.tx_idx];
+            let gene = &rec.gene;
+            let tx_len = rec
+                .final_seq
+                .as_ref()
+                .map(|s| s.len())
+                .unwrap_or_else(|| fa.seq(rec.tx_idx).len());
             let strand = if p.strand_plus { '+' } else { '-' };
             let orf_name = format!("ORF type:{} ({strand})", p.orf_type());
             writeln!(
@@ -516,27 +953,32 @@ pub fn write_orf_outputs_selection(
         }
         w.flush()?;
     }
-    // 6) TSV audit
     {
         let f = File::create(&tsv)?;
         let mut w = BufWriter::new(f);
-        w.write_all(b"gene_id\ttranscript_id\ttranscript_len\tn_isoforms\tselected_is_longest\torf_status\torf_type\tstrand\torf_start\torf_end\tprotein_len\tstart_codon\tstop_codon\n")?;
+        w.write_all(b"gene_id\ttranscript_id\ttranscript_len\tn_isoforms\tselected_is_longest\tpolished\tpolish_edits\torf_status\torf_type\tstrand\torf_start\torf_end\tprotein_len\tstart_codon\tstop_codon\n")?;
         for rec in &records {
-            let i = rec.1;
-            let tx = &tx_names[i];
-            let gene = &rec.0;
-            let tx_len = fa.seq(i).len();
-            let n_iso = rec.2;
-            let is_longest = if rec.3 { "yes" } else { "no" };
-            if let Some(p) = &rec.4 {
+            let tx = &tx_names[rec.tx_idx];
+            let gene = &rec.gene;
+            let tx_len = rec
+                .final_seq
+                .as_ref()
+                .map(|s| s.len())
+                .unwrap_or_else(|| fa.seq(rec.tx_idx).len());
+            let n_iso = rec.n_isoforms;
+            let is_longest = if rec.is_longest { "yes" } else { "no" };
+            let polished = if rec.polished { "yes" } else { "no" };
+            if let Some(p) = &rec.pred {
                 writeln!(
                     w,
-                    "{}\t{}\t{}\t{}\t{}\tok\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\tok\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     gene,
                     tx,
                     tx_len,
                     n_iso,
                     is_longest,
+                    polished,
+                    rec.polish_edits,
                     p.orf_type(),
                     if p.strand_plus { "+" } else { "-" },
                     p.cds_start1,
@@ -548,21 +990,23 @@ pub fn write_orf_outputs_selection(
             } else {
                 writeln!(
                     w,
-                    "{}\t{}\t{}\t{}\t{}\tno_orf\t\t\t\t\t\t\t",
-                    gene, tx, tx_len, n_iso, is_longest
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\tno_orf\t\t\t\t\t\t\t",
+                    gene, tx, tx_len, n_iso, is_longest, polished, rec.polish_edits
                 )?;
             }
         }
         w.flush()?;
     }
     let n_genes = records.len();
-    let n_selected_not_longest = records.iter().filter(|r| !r.3).count();
+    let n_selected_not_longest = records.iter().filter(|r| !r.is_longest).count();
     let summary = OrfSummary {
         n_genes,
         n_with_orf,
         n_complete,
         n_without_orf: n_genes.saturating_sub(n_with_orf),
         n_selected_not_longest,
+        n_polished,
+        n_polish_edits: polish_counts.edits,
         longest_fa,
         transcripts_fa,
         pep_fa,
@@ -571,19 +1015,24 @@ pub fn write_orf_outputs_selection(
         tsv,
     };
     eprintln!(
-        "-- built-in ORF: genes {} (with_orf {}: complete {} / partial {}; no_orf {}; selected_non-longest isoform {}), outputs {}.longest.fa / .orf.transcripts.fa / .orf.pep.fa / .orf.cds.fa / .orf.gff3 / .orf.tsv",
+        "-- built-in ORF: genes {} (with_orf {}: complete {} / partial {}; no_orf {}; selected_non-longest isoform {}; polish {} tx / {} edits [splice {}, F {}, G {}]), outputs {}.longest.fa / .orf.transcripts.fa / .orf.pep.fa / .orf.cds.fa / .orf.gff3 / .orf.tsv",
         summary.n_genes,
         summary.n_with_orf,
         summary.n_complete,
         summary.n_with_orf.saturating_sub(summary.n_complete),
         summary.n_without_orf,
         summary.n_selected_not_longest,
+        summary.n_polished,
+        summary.n_polish_edits,
+        polish_counts.splice_del,
+        polish_counts.f_del,
+        polish_counts.g_pre + polish_counts.g_suf,
         stem
     );
     Ok(summary)
 }
 
-/// 主流程入口：根据 args 开关调用内置 ORF 预测（默认开）。
+/// 主流程入口（classic / 无参考蛋白可用时）：仅纯 Rust ORF，不做参考蛋白 polish。
 pub fn maybe_write_orf_outputs(
     final_fa: &Path,
     args: &OhoutransArgs,
@@ -591,11 +1040,43 @@ pub fn maybe_write_orf_outputs(
     if !args.orf {
         return Ok(None);
     }
-    write_orf_outputs_selection(
+    write_orf_outputs_with_polish(
         final_fa,
         args.orf_min_aa,
         args.orf_complete_only,
         !args.orf_longest_transcript,
+        None,
+    )
+    .map(Some)
+}
+
+/// 有参模式入口：若启用 --orf-polish 且提供 miniprot + 参考蛋白，对编码代表转录本先做参考蛋白 polish 再 ORF。
+pub fn maybe_write_orf_outputs_guided(
+    final_fa: &Path,
+    args: &OhoutransArgs,
+    ref_proteins: &[(&str, &[u8])],
+    miniprot: Option<&Path>,
+) -> Result<Option<OrfSummary>, CommonError> {
+    if !args.orf {
+        return Ok(None);
+    }
+    let polish = if args.orf_polish && !ref_proteins.is_empty() {
+        miniprot.map(|bin| OrfPolishConfig {
+            miniprot: bin,
+            ref_proteins,
+            threads: args.cpu.max(1),
+            remove_introns: true,
+            min_intron_len: 20,
+        })
+    } else {
+        None
+    };
+    write_orf_outputs_with_polish(
+        final_fa,
+        args.orf_min_aa,
+        args.orf_complete_only,
+        !args.orf_longest_transcript,
+        polish,
     )
     .map(Some)
 }
@@ -705,6 +1186,58 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn dummy_paf(cs: &str, tlen: usize, minus: bool) -> PafRec {
+        PafRec {
+            qname: "Q".to_string(),
+            qs: 0,
+            qe: 10,
+            minus,
+            tname: "tx".to_string(),
+            tlen: tlen as i64,
+            tstart: 0,
+            tend: tlen as i64,
+            score: 100,
+            cs: Some(cs.to_string()),
+        }
+    }
+
+    #[test]
+    fn polish_f_del_repairs_frameshift() {
+        // view: ATG AAAA TAA (10 nt); delete one extra A via cs :1-a:2 -> ATG AAA TAA
+        let tx = b"ATGAAAATAA";
+        let paf = dummy_paf(":1-a:2", tx.len(), false);
+        let (fixed, counts) = repair_transcript_with_paf(tx, &paf, true, 20).expect("repair");
+        assert_eq!(fixed, b"ATGAAATAA");
+        assert_eq!(counts.f_del, 1);
+        assert_eq!(counts.edits, 1);
+    }
+
+    #[test]
+    fn polish_g_ins_repairs_codon() {
+        // view: ATG A TAA (7 nt): cs :1*aK:1 -> insert "AA" after A, ATG AAA TAA
+        let tx = b"ATGATAA";
+        let paf = dummy_paf(":1*aK:1", tx.len(), false);
+        let (fixed, counts) = repair_transcript_with_paf(tx, &paf, true, 20).expect("repair");
+        assert_eq!(fixed, b"ATGAAATAA");
+        assert_eq!(counts.g_suf, 1);
+        assert_eq!(counts.edits, 1);
+    }
+
+    #[test]
+    fn polish_removes_short_intron_and_respects_length_threshold() {
+        // view: ATG + 24nt + TAA (30 nt): cs :1~gt24ag:1 -> remove 24 nt intron
+        let tx = format!("ATG{}TAA", "G".repeat(24));
+        let tx = tx.as_bytes();
+        let paf = dummy_paf(":1~gt24ag:1", tx.len(), false);
+        let (fixed, counts) = repair_transcript_with_paf(tx, &paf, true, 20).expect("repair");
+        assert_eq!(fixed, b"ATGTAA");
+        assert_eq!(counts.splice_del, 1);
+        // below min_intron_len -> skip
+        assert!(repair_transcript_with_paf(tx, &paf, true, 25).is_none());
+        // remove_introns=false -> skip (contains ~)
+        assert!(repair_transcript_with_paf(tx, &paf, false, 20).is_none());
+    }
+
     #[test]
     fn selects_coding_isoform_over_longest_transcript_and_fallback_flag() {
         let dir =
@@ -737,7 +1270,7 @@ mod tests {
         assert!(pep.starts_with(">g1_i2\nM"), "{pep}");
         let tsv = fs::read_to_string(&sum.tsv).unwrap();
         assert!(
-            tsv.contains("g1\tg1_i2\t36\t2\tno\tok\tcomplete\t+"),
+            tsv.contains("g1\tg1_i2\t36\t2\tno\tno\t0\tok\tcomplete\t+"),
             "{tsv}"
         );
 
@@ -752,7 +1285,10 @@ mod tests {
         assert_eq!(sum2.n_with_orf, 0);
         assert_eq!(sum2.n_selected_not_longest, 0);
         let tsv2 = fs::read_to_string(&sum2.tsv).unwrap();
-        assert!(tsv2.contains("g1\tg1_i1\t600\t2\tyes\tno_orf"), "{tsv2}");
+        assert!(
+            tsv2.contains("g1\tg1_i1\t600\t2\tyes\tno\t0\tno_orf"),
+            "{tsv2}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

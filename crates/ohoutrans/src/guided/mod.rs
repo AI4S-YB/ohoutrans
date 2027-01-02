@@ -899,8 +899,18 @@ pub fn run_guided(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
 
     // 6e. regroup（默认开，--no-regroup 零副作用）
     maybe_regroup(&final_fa, args, &guided_dir)?;
-    // 6f. 内置 ORF 预测（TransDecoder_rs 轻量版；默认开）
-    crate::orf::maybe_write_orf_outputs(&final_fa, args)?;
+    // 6f. 内置 ORF 预测（TransDecoder_rs 轻量版；默认开）+ --ref 参考蛋白 miniprot polish
+    let ref_prots_orf: Vec<(&str, &[u8])> = if args.orf && args.orf_polish {
+        catalog
+            .loci
+            .iter()
+            .filter(|l| !l.ref_protein.is_empty())
+            .map(|l| (l.id.as_str(), l.ref_protein.as_slice()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    crate::orf::maybe_write_orf_outputs_guided(&final_fa, args, &ref_prots_orf, miniprot_bin.as_deref())?;
 
     let mp_status = if !args.miniprot {
         "未开启（--no-miniprot）"
