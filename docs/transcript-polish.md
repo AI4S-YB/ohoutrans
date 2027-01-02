@@ -1,8 +1,8 @@
 # 下游注释后处理：转录本 polish + CDS 边界救援（推荐默认）
 
-适用于已经用 `ohoutrans --ref` 组装出转录本、并希望进一步做**蛋白编码基因注释 / 蛋白 BUSCO** 的用户。脚本位于 `scripts/`：
+**默认不需要**：`ohoutrans` 已内置纯 Rust ORF 预测（含 `--ref` 参考蛋白 miniprot polish），默认直接输出每基因最长转录本、编码代表转录本及最长 ORF 的蛋白/CDS/GFF/审计表。本页脚本仅用于**可选进阶场景**（已有外部 ANNEVO/RefAnno 流程要衔接，或单独复核内置 polish 逻辑；脚本位于 `scripts/`）：
 
-> 如果只需要零依赖的每基因最长转录本 + 最长 ORF（蛋白/CDS/GFF），ohoutrans 已默认内置纯 Rust ORF 阶段（`--orf`，见 [`docs/orf-prediction.md`](orf-prediction.md)）；本页是进一步把蛋白 BUSCO/注释质量拉高的可选后处理流程。
+> 内置 ORF 默认已覆盖最长转录本/编码代表转录本 + 最长 ORF 的蛋白/CDS/GFF，且 `--ref` 默认包含参考蛋白 miniprot polish，无需外置 TransDecoder/ANNEVO；详见 [`docs/orf-prediction.md`](orf-prediction.md)。
 
 - `scripts/polish_transcripts.py`：基于参考蛋白 `miniprot --trans` 比对，在**转录本核苷酸序列层**修复 1–2 bp 移码，并默认剪除短滞留内含子；
 - `scripts/rescue_cds.py`：对 ANNEVO 在（polish 后）转录本上输出的 GFF 做 CDS/ORF 边界救援，默认允许 partial ORF 并显式标注。

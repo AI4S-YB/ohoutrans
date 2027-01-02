@@ -103,6 +103,6 @@ polish 统计（brap/chir）：brap 修复 1,177 条编码代表转录本 / 1,29
 
 **13 物种 Atha-ref（跨种参考）平均蛋白 BUSCO = 90.62%（中位 90.9%，范围 84.9–96.0%）**，同样超过 raw RefAnno 3-way 合并的 89.72%（ANNEVO 87.93%、Perl TD 75.76%、transcript BUSCO 93.86%）。
 
-## 与最佳蛋白注释流程的关系
+## 与外部预测器的关系
 
-内置 ORF 默认提供零依赖、快速的高质量每基因编码代表与蛋白/CDS/GFF；对需要极致蛋白 BUSCO/功能注释的场景，仍可使用下游 polish + ANNEVO + rescue 流程（`scripts/polish_transcripts.py` → ANNEVO → `scripts/rescue_cds.py`；brap 92.6% / chir 89.6%，见 `docs/transcript-polish.md`）。内置 ORF 与 polish 后流程也可以组合：先 `polish_transcripts.py` 得到 polished transcripts，再用外部 ORF/已有注释工具。
+默认已经**不需要外置 Perl TransDecoder / ANNEVO / RefAnno 等预测器**：内置 ORF 阶段（含 `--ref` 参考蛋白 polish）直接产出每基因编码代表与蛋白/CDS/GFF。`scripts/polish_transcripts.py` / `scripts/rescue_cds.py` 仅作为可选进阶保留：用于已有外部 ANNEVO/RefAnno 流程的衔接或独立复核（`docs/transcript-polish.md`；对应外部流程 brap 92.6% / chir 89.6%，内置默认 brap 92.4% / chir 90.5%）。
