@@ -136,7 +136,7 @@ fn recursive_e2e_with_checkpoint_resume() {
     assert_eq!(map_text.lines().filter(|l| !l.is_empty()).count(), n);
     let stem = final_fa.file_name().unwrap().to_string_lossy().to_string();
     let stem = stem.strip_suffix(".fasta").unwrap_or(&stem).to_string();
-    for suf in ["longest.fa", "orf.pep.fa", "orf.cds.fa", "orf.gff3", "orf.tsv"] {
+    for suf in ["longest.fa", "orf.transcripts.fa", "orf.pep.fa", "orf.cds.fa", "orf.gff3", "orf.tsv"] {
         let p = final_fa.parent().unwrap().join(format!("{stem}.{suf}"));
         assert!(p.is_file(), "missing built-in ORF output: {}", p.display());
     }

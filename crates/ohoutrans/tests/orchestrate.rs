@@ -126,6 +126,7 @@ fn end_to_end_small() {
     let parent = final_fa.parent().unwrap();
     for suf in [
         "longest.fa",
+        "orf.transcripts.fa",
         "orf.pep.fa",
         "orf.cds.fa",
         "orf.gff3",

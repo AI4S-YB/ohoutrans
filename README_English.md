@@ -101,10 +101,11 @@ With `--output /data/sample`, results are written in `/data/` prefixed with `sam
 | `sample.ohoutrans.family_map` | Two-column TSV: `family_id<TAB>transcript_name`; `principal.fa` headers start with the family ID |
 | `sample.ohoutrans.fasta.gene_trans_map` | Two-column TSV: `gene_id<TAB>transcript_name`, ready for downstream tools such as `regroup` |
 | `sample.ohoutrans.longest.fa` | **Longest transcript per gene** (built-in ORF stage, ON by default; grouped by `gene_trans_map` gene_id, ties by transcript name) |
-| `sample.ohoutrans.orf.pep.fa` | Longest ORF protein per gene (terminal `*` removed) |
-| `sample.ohoutrans.orf.cds.fa` | Longest ORF CDS nucleotide per gene (coding orientation; complete ORFs include terminal stop codon) |
+| `sample.ohoutrans.orf.transcripts.fa` | Selected **coding representative transcript** per gene (default: isoform with longest ORF; fallback longest; `--orf-longest-transcript` restores strict longest) |
+| `sample.ohoutrans.orf.pep.fa` | Longest ORF protein on the coding representative (terminal `*` removed) |
+| `sample.ohoutrans.orf.cds.fa` | Corresponding longest ORF CDS nucleotide (coding orientation; complete ORFs include terminal stop codon) |
 | `sample.ohoutrans.orf.gff3` | `gene`/`mRNA`/`exon`/`CDS` on transcript sequences (partial CDS flagged `5_prime_partial`/`3_prime_partial`) |
-| `sample.ohoutrans.orf.tsv` | Per-gene ORF audit table (lengths/type/strand/coordinates/protein_len/start&stop) |
+| `sample.ohoutrans.orf.tsv` | Per-gene ORF audit table (lengths/n_isoforms/is_longest/type/strand/coordinates/protein_len/start&stop) |
 
 - With `--no-regroup`: only `.ohoutrans.fasta` and `.ohoutrans.fasta.gene_trans_map` are produced.
 - **Extra guided-mode sidecars** (prefixed with `sample.ohoutrans.`):
@@ -133,12 +134,13 @@ Key takeaways:
 
 ### 2.5 Built-in ORF prediction (ON by default, TransDecoder_rs lightweight)
 
-A pure-Rust ORF stage is built into every run: it writes `<stem>.longest.fa`, `.orf.pep.fa`, `.orf.cds.fa`, `.orf.gff3`, and `.orf.tsv` without Perl TransDecoder, ANNEVO, or extra dependencies.
+A pure-Rust ORF stage is built into every run: it writes `<stem>.longest.fa`, `.orf.transcripts.fa`, `.orf.pep.fa`, `.orf.cds.fa`, `.orf.gff3`, and `.orf.tsv` without Perl TransDecoder, ANNEVO, or extra dependencies.
 
-- Rules follow TransDecoder LongOrfs: 6 reading frames on both strands, partial/internal stop-to-stop ORFs allowed by default, default `--orf-min-aa 100` (same `-m` convention), longest transcript per gene and longest ORF per transcript;
-- Flags: `--no-orf`, `--orf-min-aa <N>`, `--orf-complete-only` (complete ATG..stop only);
-- Validation (`embryophyta_odb10` protein BUSCO): brap 46MB / 34,671 transcripts runs in ~**0.5s** (Perl TransDecoder.LongOrfs ~55s, ~100×), matching Perl TD BUSCO on raw longest transcripts (brap 80.2% / chir 60.0%) and on polished transcripts (91.8% / 88.8%); protein sequences match Perl TD per-gene longest ORFs >99.96% (only same-length tie differences);
-- Note: this is a LongOrfs-equivalent longest-ORF predictor (no Pfam filtering); partial ORFs are flagged in GFF/TSV. Full rules/outputs/validation: [`docs/orf-prediction.md`](docs/orf-prediction.md).
+- Rules follow TransDecoder LongOrfs: 6 reading frames on both strands, partial/internal stop-to-stop ORFs allowed by default, default `--orf-min-aa 100` (same `-m` convention);
+- **Default isoform-aware selection**: evaluate longest ORF across all isoforms per gene and pick the longest-ORF transcript as coding representative (`orf.transcripts.fa`); `longest.fa` still holds the true longest transcript. `--orf-longest-transcript` restores strict longest-transcript mode;
+- Flags: `--no-orf`, `--orf-min-aa <N>`, `--orf-complete-only` (complete ATG..stop only), `--orf-longest-transcript`;
+- Validation (`embryophyta_odb10` protein BUSCO): on raw full FASTA, default isoform-aware selection gives **13-species own-ref mean 93.22%** (median 93.7%, range 88.8–96.0%) and **Atha-ref mean 90.62%** (median 90.9%, range 84.9–96.0%), both above raw RefAnno 3-way merge (own **90.32%** / Atha **89.72%**), ANNEVO (89.16%/87.93%) and Perl TransDecoder (77.22%/75.76%), close to transcript BUSCO (own 93.95% / Atha 93.86%); brap **91.9%** / chir **89.6%** (above raw RefAnno 89.0/85.1; brap close to best polish+ANNEVO+rescue 92.6%, chir equal 89.6%); brap 235,069 isoforms run in ~2.4s. For exact Perl-TD equivalence with `--orf-longest-transcript`, protein sequences match Perl TD per-gene longest ORFs >99.96% (only same-length tie differences) and BUSCO matches raw longest (80.2/60.0) and polished (91.8/88.8);
+- Note: LongOrfs-equivalent longest-ORF prediction (no Pfam filtering); partial ORFs are flagged in GFF/TSV. Full rules/outputs/validation: [`docs/orf-prediction.md`](docs/orf-prediction.md).
 
 ### 2.6 Downstream annotation: transcript polish + CDS boundary rescue (recommended defaults)
 
@@ -221,7 +223,7 @@ Do not combine regroup tuning flags with `--no-regroup` (ignored with a warning 
 
 ### Current mainline (main branch, v0.8.1)
 
-- **Built-in pure-Rust ORF prediction (TransDecoder_rs lightweight, ON by default)**: every run writes per-gene longest transcript plus longest-ORF protein/CDS/GFF/audit files (`.longest.fa`, `.orf.pep.fa`, `.orf.cds.fa`, `.orf.gff3`, `.orf.tsv`), aligned with TransDecoder LongOrfs 6-frame/partial-ORF rules; brap 34,671 transcripts take ~0.5s vs Perl TD ~55s (~100×), with identical protein BUSCO levels (raw 80.2/60.0%, polished 91.8/88.8% on brap/chir). Details: [`docs/orf-prediction.md`](docs/orf-prediction.md).
+- **Built-in pure-Rust ORF prediction (TransDecoder_rs lightweight, ON by default)**: every run writes per-gene longest transcript, selected coding representative, and longest-ORF protein/CDS/GFF/audit files (`.longest.fa`, `.orf.transcripts.fa`, `.orf.pep.fa`, `.orf.cds.fa`, `.orf.gff3`, `.orf.tsv`); default selects the coding isoform with the longest ORF across all isoforms (`--orf-longest-transcript` restores strict longest), giving **13-species own-ref mean protein BUSCO 93.22%** and **Atha-ref 90.62%** (both above raw RefAnno 3-way merge 90.32%/89.72%, ANNEVO 89.16%/87.93% and Perl TransDecoder 77.22%/75.76%; own-ref close to transcript BUSCO 93.95%); brap 91.9% / chir 89.6%, ~2.4s for 235k brap isoforms; LongOrfs rule equivalence matches Perl TD >99.96% protein identity and identical BUSCO under `--orf-longest-transcript`. Details: [`docs/orf-prediction.md`](docs/orf-prediction.md).
 - **Downstream transcript polish and CDS boundary rescue scripts (recommended defaults)**: added `scripts/polish_transcripts.py` (reference-protein miniprot cs nucleotide-level 1-2 bp frameshift repair plus default removal of retained short introns >=20 bp) and `scripts/rescue_cds.py` (ANNEVO GFF boundary rescue, partial ORFs allowed and flagged by default). Conspecific-reference + ohoutrans protein BUSCO rises from 88.0% to **92.6%** on brap and from 83.6% to **89.6%** on chir versus raw ANNEVO; see [`docs/transcript-polish.md`](docs/transcript-polish.md).
 - **Project and output renaming**: binary, crates, and default output suffixes are now `ohoutrans` (`*.ohoutrans.fasta`, `*.ohoutrans.principal.fa`, replacing `.Trinity.*`). **Update hardcoded legacy paths** (v0.7.0 and earlier tagged binaries still write `.Trinity.*` names).
 - **One-command Conda setup and CLI self-checks**: added `environment.yml` and `scripts/install_conda.sh` (with `--cn-mirror`); all release binaries support `--help` / `--version` with strict flag validation.

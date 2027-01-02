@@ -254,7 +254,9 @@ pub struct OrfSummary {
     pub n_with_orf: usize,
     pub n_complete: usize,
     pub n_without_orf: usize,
+    pub n_selected_not_longest: usize,
     pub longest_fa: PathBuf,
+    pub transcripts_fa: PathBuf,
     pub pep_fa: PathBuf,
     pub cds_fa: PathBuf,
     pub gff3: PathBuf,
@@ -292,11 +294,32 @@ fn write_wrapped(w: &mut impl Write, seq: &[u8]) -> Result<(), CommonError> {
     Ok(())
 }
 
+fn orf_rank(p: &OrfPrediction) -> (usize, u8, u8, u8, u8) {
+    (
+        p.protein.len(),
+        if p.is_complete() { 1 } else { 0 },
+        if p.start_ok { 1 } else { 0 },
+        if p.has_stop { 1 } else { 0 },
+        if p.strand_plus { 1 } else { 0 },
+    )
+}
+
 /// 生成内置 ORF 输出（假定 `final_fa` 与 `<final_fa>.gene_trans_map` 已写盘）。
+/// 默认从每个基因的全部 isoform 中选最长 ORF 的编码代表转录本。
 pub fn write_orf_outputs(
     final_fa: &Path,
     min_aa: usize,
     complete_only: bool,
+) -> Result<OrfSummary, CommonError> {
+    write_orf_outputs_selection(final_fa, min_aa, complete_only, true)
+}
+
+/// `select_best_isoform=false` 时回退为严格“每基因最长转录本 -> 最长 ORF”。
+pub fn write_orf_outputs_selection(
+    final_fa: &Path,
+    min_aa: usize,
+    complete_only: bool,
+    select_best_isoform: bool,
 ) -> Result<OrfSummary, CommonError> {
     let fa = read_fasta_flat(final_fa)?;
     let map_path = final_fa.with_file_name(format!(
@@ -309,32 +332,76 @@ pub fn write_orf_outputs(
     let gene_map = read_gene_map(&map_path);
     let n = fa.len();
     let mut tx_names: Vec<String> = Vec::with_capacity(n);
-    let mut tx_genes: Vec<String> = Vec::with_capacity(n);
-    let mut best_for_gene: FxHashMap<String, usize> = FxHashMap::default();
+    let mut gene_order: Vec<String> = Vec::new();
+    let mut gene_txs: FxHashMap<String, Vec<usize>> = FxHashMap::default();
     for i in 0..n {
         let tx = fa.accession(i).to_string();
         let gene = gene_map.get(&tx).cloned().unwrap_or_else(|| tx.clone());
         tx_names.push(tx);
-        tx_genes.push(gene.clone());
-        let len_i = fa.seq(i).len();
-        match best_for_gene.get(&gene).copied() {
-            None => {
-                best_for_gene.insert(gene, i);
-            }
-            Some(old) => {
-                let len_old = fa.seq(old).len();
-                if len_i > len_old
-                    || (len_i == len_old && tx_names[i].as_str() < tx_names[old].as_str())
-                {
-                    best_for_gene.insert(gene, i);
+        let entry = gene_txs.entry(gene.clone()).or_default();
+        if entry.is_empty() {
+            gene_order.push(gene);
+        }
+        entry.push(i);
+    }
+    let longest_indices: Vec<usize> = gene_order
+        .iter()
+        .map(|g| {
+            let idxs = &gene_txs[g];
+            let mut best = idxs[0];
+            for &i in idxs.iter().skip(1) {
+                let li = fa.seq(i).len();
+                let lb = fa.seq(best).len();
+                if li > lb || (li == lb && tx_names[i].as_str() < tx_names[best].as_str()) {
+                    best = i;
                 }
             }
-        }
-    }
-    // 保持主 fasta 中选中转录本的原始顺序
-    let selected: Vec<usize> = (0..n)
-        .filter(|&i| best_for_gene.get(&tx_genes[i]) == Some(&i))
+            best
+        })
         .collect();
+
+    // 每个基因返回: (gene, selected_tx_idx, n_isoforms, selected_is_longest, pred)
+    let groups: Vec<(String, Vec<usize>, usize)> = gene_order
+        .iter()
+        .enumerate()
+        .map(|(gi, g)| (g.clone(), gene_txs[g].clone(), longest_indices[gi]))
+        .collect();
+    let mut records: Vec<(String, usize, usize, bool, Option<OrfPrediction>)> = groups
+        .par_iter()
+        .map(|(gene, idxs, longest)| {
+            if select_best_isoform {
+                let mut best: Option<(OrfPrediction, usize)> = None;
+                for &i in idxs {
+                    if let Some(p) = find_best_orf(fa.seq(i), min_aa, complete_only) {
+                        let replace = match &best {
+                            None => true,
+                            Some((bp, bi)) => {
+                                let r = orf_rank(&p);
+                                let br = orf_rank(bp);
+                                if r != br {
+                                    r > br
+                                } else {
+                                    tx_names[i].as_str() < tx_names[*bi].as_str()
+                                }
+                            }
+                        };
+                        if replace {
+                            best = Some((p, i));
+                        }
+                    }
+                }
+                match best {
+                    Some((p, i)) => (gene.clone(), i, idxs.len(), i == *longest, Some(p)),
+                    None => (gene.clone(), *longest, idxs.len(), true, None),
+                }
+            } else {
+                let i = *longest;
+                let p = find_best_orf(fa.seq(i), min_aa, complete_only);
+                (gene.clone(), i, idxs.len(), true, p)
+            }
+        })
+        .collect();
+    records.sort_by_key(|r| r.1);
 
     let final_name = final_fa
         .file_name()
@@ -346,63 +413,76 @@ pub fn write_orf_outputs(
         .to_string();
     let parent = final_fa.parent().unwrap_or_else(|| Path::new("."));
     let longest_fa = parent.join(format!("{stem}.longest.fa"));
+    let transcripts_fa = parent.join(format!("{stem}.orf.transcripts.fa"));
     let pep_fa = parent.join(format!("{stem}.orf.pep.fa"));
     let cds_fa = parent.join(format!("{stem}.orf.cds.fa"));
     let gff3 = parent.join(format!("{stem}.orf.gff3"));
     let tsv = parent.join(format!("{stem}.orf.tsv"));
 
+    // 1) 每基因真正最长转录本（按主 fasta 顺序）
     {
+        let mut sorted_longest = longest_indices.clone();
+        sorted_longest.sort_unstable();
         let f = File::create(&longest_fa)?;
         let mut w = BufWriter::new(f);
-        for &i in &selected {
+        for &i in &sorted_longest {
             writeln!(w, ">{}", tx_names[i])?;
             write_wrapped(&mut w, fa.seq(i))?;
         }
         w.flush()?;
     }
-
-    let preds: Vec<Option<OrfPrediction>> = selected
-        .par_iter()
-        .map(|&i| find_best_orf(fa.seq(i), min_aa, complete_only))
-        .collect();
-
+    // 2) 选中的编码代表转录本（默认最长 ORF isoform；无 ORF 时回退最长转录本）
+    {
+        let f = File::create(&transcripts_fa)?;
+        let mut w = BufWriter::new(f);
+        for rec in &records {
+            let i = rec.1;
+            writeln!(w, ">{}", tx_names[i])?;
+            write_wrapped(&mut w, fa.seq(i))?;
+        }
+        w.flush()?;
+    }
+    // 3) 蛋白
     let mut n_with_orf = 0usize;
     let mut n_complete = 0usize;
     {
         let f = File::create(&pep_fa)?;
         let mut w = BufWriter::new(f);
-        for (k, &i) in selected.iter().enumerate() {
-            if let Some(p) = &preds[k] {
-                writeln!(w, ">{}", tx_names[i])?;
+        for rec in &records {
+            if let Some(p) = &rec.4 {
+                writeln!(w, ">{}", tx_names[rec.1])?;
                 write_wrapped(&mut w, &p.protein)?;
             }
         }
         w.flush()?;
     }
+    // 4) CDS
     {
         let f = File::create(&cds_fa)?;
         let mut w = BufWriter::new(f);
-        for (k, &i) in selected.iter().enumerate() {
-            if let Some(p) = &preds[k] {
-                writeln!(w, ">{}", tx_names[i])?;
+        for rec in &records {
+            if let Some(p) = &rec.4 {
+                writeln!(w, ">{}", tx_names[rec.1])?;
                 write_wrapped(&mut w, &p.cds)?;
             }
         }
         w.flush()?;
     }
+    // 5) GFF3
     {
         let f = File::create(&gff3)?;
         let mut w = BufWriter::new(f);
         w.write_all(b"##gff-version 3\n")?;
         w.write_all(b"# ohoutrans built-in ORF predictions on transcript sequences (seqid = transcript ID; 1-based inclusive)\n")?;
-        for (k, &i) in selected.iter().enumerate() {
-            let Some(p) = &preds[k] else { continue };
+        for rec in &records {
+            let Some(p) = &rec.4 else { continue };
             n_with_orf += 1;
             if p.is_complete() {
                 n_complete += 1;
             }
+            let i = rec.1;
             let tx = &tx_names[i];
-            let gene = &tx_genes[i];
+            let gene = &rec.0;
             let tx_len = fa.seq(i).len();
             let strand = if p.strand_plus { '+' } else { '-' };
             let orf_name = format!("ORF type:{} ({strand})", p.orf_type());
@@ -436,21 +516,27 @@ pub fn write_orf_outputs(
         }
         w.flush()?;
     }
+    // 6) TSV audit
     {
         let f = File::create(&tsv)?;
         let mut w = BufWriter::new(f);
-        w.write_all(b"gene_id\ttranscript_id\ttranscript_len\torf_status\torf_type\tstrand\torf_start\torf_end\tprotein_len\tstart_codon\tstop_codon\n")?;
-        for (k, &i) in selected.iter().enumerate() {
+        w.write_all(b"gene_id\ttranscript_id\ttranscript_len\tn_isoforms\tselected_is_longest\torf_status\torf_type\tstrand\torf_start\torf_end\tprotein_len\tstart_codon\tstop_codon\n")?;
+        for rec in &records {
+            let i = rec.1;
             let tx = &tx_names[i];
-            let gene = &tx_genes[i];
+            let gene = &rec.0;
             let tx_len = fa.seq(i).len();
-            if let Some(p) = &preds[k] {
+            let n_iso = rec.2;
+            let is_longest = if rec.3 { "yes" } else { "no" };
+            if let Some(p) = &rec.4 {
                 writeln!(
                     w,
-                    "{}\t{}\t{}\tok\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\tok\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     gene,
                     tx,
                     tx_len,
+                    n_iso,
+                    is_longest,
                     p.orf_type(),
                     if p.strand_plus { "+" } else { "-" },
                     p.cds_start1,
@@ -460,30 +546,38 @@ pub fn write_orf_outputs(
                     if p.has_stop { "yes" } else { "no" },
                 )?;
             } else {
-                writeln!(w, "{}\t{}\t{}\tno_orf\t\t\t\t\t\t\t", gene, tx, tx_len)?;
+                writeln!(
+                    w,
+                    "{}\t{}\t{}\t{}\t{}\tno_orf\t\t\t\t\t\t\t",
+                    gene, tx, tx_len, n_iso, is_longest
+                )?;
             }
         }
         w.flush()?;
     }
-    let n_genes = selected.len();
+    let n_genes = records.len();
+    let n_selected_not_longest = records.iter().filter(|r| !r.3).count();
     let summary = OrfSummary {
         n_genes,
         n_with_orf,
         n_complete,
         n_without_orf: n_genes.saturating_sub(n_with_orf),
+        n_selected_not_longest,
         longest_fa,
+        transcripts_fa,
         pep_fa,
         cds_fa,
         gff3,
         tsv,
     };
     eprintln!(
-        "-- built-in ORF: genes {} (with_orf {}: complete {} / partial {}; no_orf {}), outputs {}.longest.fa / .orf.pep.fa / .orf.cds.fa / .orf.gff3 / .orf.tsv",
+        "-- built-in ORF: genes {} (with_orf {}: complete {} / partial {}; no_orf {}; selected_non-longest isoform {}), outputs {}.longest.fa / .orf.transcripts.fa / .orf.pep.fa / .orf.cds.fa / .orf.gff3 / .orf.tsv",
         summary.n_genes,
         summary.n_with_orf,
         summary.n_complete,
         summary.n_with_orf.saturating_sub(summary.n_complete),
         summary.n_without_orf,
+        summary.n_selected_not_longest,
         stem
     );
     Ok(summary)
@@ -497,7 +591,13 @@ pub fn maybe_write_orf_outputs(
     if !args.orf {
         return Ok(None);
     }
-    write_orf_outputs(final_fa, args.orf_min_aa, args.orf_complete_only).map(Some)
+    write_orf_outputs_selection(
+        final_fa,
+        args.orf_min_aa,
+        args.orf_complete_only,
+        !args.orf_longest_transcript,
+    )
+    .map(Some)
 }
 
 #[cfg(test)]
@@ -598,8 +698,61 @@ mod tests {
         assert!(tsv.contains("no_orf"), "{tsv}");
         let longest = fs::read_to_string(&sum.longest_fa).unwrap();
         assert!(longest.contains(">g1_i2\n") && !longest.contains(">g1_i1\n"));
+        let selected = fs::read_to_string(&sum.transcripts_fa).unwrap();
+        assert!(selected.contains(">g1_i2\n") && selected.contains(">g2_i1\n"));
         let cds = fs::read_to_string(&sum.cds_fa).unwrap();
         assert!(cds.starts_with(">g1_i2\n"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selects_coding_isoform_over_longest_transcript_and_fallback_flag() {
+        let dir =
+            std::env::temp_dir().join(format!("ohoutrans_orf_isoform_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let d1 = dir.join("best");
+        fs::create_dir_all(&d1).unwrap();
+        let fa_path = d1.join("out.ohoutrans.fasta");
+        let map_path = d1.join("out.ohoutrans.fasta.gene_trans_map");
+        let long_noncoding = "CCC".repeat(200);
+        let short_coding = format!("ATG{}TAA", "AAA".repeat(10));
+        fs::write(
+            &fa_path,
+            format!(">g1_i1\n{}\n>g1_i2\n{}\n", long_noncoding, short_coding),
+        )
+        .unwrap();
+        fs::write(&map_path, "g1\tg1_i1\ng1\tg1_i2\n").unwrap();
+        let sum = write_orf_outputs(&fa_path, 5, true).unwrap();
+        assert_eq!(sum.n_genes, 1);
+        assert_eq!(sum.n_with_orf, 1);
+        assert_eq!(sum.n_selected_not_longest, 1);
+        assert!(fs::read_to_string(&sum.longest_fa)
+            .unwrap()
+            .contains(">g1_i1\n"));
+        assert!(fs::read_to_string(&sum.transcripts_fa)
+            .unwrap()
+            .contains(">g1_i2\n"));
+        let pep = fs::read_to_string(&sum.pep_fa).unwrap();
+        assert!(pep.starts_with(">g1_i2\nM"), "{pep}");
+        let tsv = fs::read_to_string(&sum.tsv).unwrap();
+        assert!(
+            tsv.contains("g1\tg1_i2\t36\t2\tno\tok\tcomplete\t+"),
+            "{tsv}"
+        );
+
+        // strict longest transcript mode: 600nt noncoding isoform has no complete ORF
+        let d2 = dir.join("longest_only");
+        fs::create_dir_all(&d2).unwrap();
+        let fa2 = d2.join("out.ohoutrans.fasta");
+        let map2 = d2.join("out.ohoutrans.fasta.gene_trans_map");
+        fs::copy(&fa_path, &fa2).unwrap();
+        fs::copy(&map_path, &map2).unwrap();
+        let sum2 = write_orf_outputs_selection(&fa2, 5, true, false).unwrap();
+        assert_eq!(sum2.n_with_orf, 0);
+        assert_eq!(sum2.n_selected_not_longest, 0);
+        let tsv2 = fs::read_to_string(&sum2.tsv).unwrap();
+        assert!(tsv2.contains("g1\tg1_i1\t600\t2\tyes\tno_orf"), "{tsv2}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

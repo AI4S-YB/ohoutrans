@@ -76,6 +76,7 @@ python3 scripts/rescue_cds.py \
 | RefAnno 2-way（救援 GFF + TD） | 92.4 | 89.6 |
 | RefAnno 3-way（救援 GFF + Tiberius + TD） | 91.9 | 89.5 |
 | miniprot 翻译上界（参考蛋白翻译，非可比默认输出） | 92.1 | 90.6 |
+| 内置 ORF 默认（跨 isoform 选优，未 polish；详见 `orf-prediction.md`） | 91.9 | 89.6 |
 
 要点：
 

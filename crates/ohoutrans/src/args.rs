@@ -112,6 +112,8 @@ pub struct OhoutransArgs {
     pub orf_min_aa: usize,
     /// `--orf-complete-only` 只保留完整 ATG..stop ORF（默认允许 partial/internal）。
     pub orf_complete_only: bool,
+    /// `--orf-longest-transcript` 回退严格“每基因最长转录本->最长 ORF”（默认跨 isoform 选最长 ORF）。
+    pub orf_longest_transcript: bool,
     /// **Rust 版扩展**: 中间产物（归一化目录、both.fa、mer_counts、inchworm、
     /// chrysalis 整个目录、butterfly 中间物）全部写到 `<scratch>/<output 目录名>/`
     /// 而非 --output 下; 最终 `<output>.ohoutrans.fasta` 与 gene_trans_map 仍落在
@@ -382,17 +384,20 @@ pub fn help_text() -> String {
          \x20 sample.ohoutrans.family_map              TSV: family_id <TAB> transcript_name\n\
          \x20 sample.ohoutrans.fasta.gene_trans_map    TSV: gene_id <TAB> transcript_name\n\
          \x20 sample.ohoutrans.longest.fa              Longest transcript per gene (built-in ORF stage, ON by default)\n\
-         \x20 sample.ohoutrans.orf.pep.fa              Longest ORF protein per gene (terminal stop removed)\n\
-         \x20 sample.ohoutrans.orf.cds.fa              Longest ORF CDS nucleotide per gene\n\
+         \x20 sample.ohoutrans.orf.transcripts.fa      Selected coding representative transcript per gene (longest-ORF isoform)\n\
+         \x20 sample.ohoutrans.orf.pep.fa              Longest ORF protein on the selected coding transcript (terminal stop removed)\n\
+         \x20 sample.ohoutrans.orf.cds.fa              Corresponding ORF CDS nucleotide\n\
          \x20 sample.ohoutrans.orf.gff3                Gene/mRNA/exon/CDS GFF3 on transcript sequences\n\
-         \x20 sample.ohoutrans.orf.tsv                 Per-gene ORF audit table (lengths/type/coords/partial flags)\n\
+         \x20 sample.ohoutrans.orf.tsv                 Per-gene ORF audit table (lengths/n_isoforms/is_longest/type/coords/partial)\n\
          \x20 (with --ref also writes sample.ohoutrans.gene_manifest.tsv [status: full >=90% exonic\n\
          \x20  coverage / partial / missing], sample.ohoutrans.placements.tsv, sample.ohoutrans.novel.fa)\n\
 \n\
          Built-in ORF prediction (TransDecoder_rs lightweight, ON by default):\n\
-         \x20 --no-orf                    Disable longest-transcript + longest-ORF outputs\n\
+         \x20 --no-orf                    Disable longest-transcript + selected coding transcript + ORF outputs\n\
          \x20 --orf-min-aa <N>            Minimum ORF protein length (default: 100; TransDecoder LongOrfs -m convention)\n\
          \x20 --orf-complete-only         Keep only complete ATG..stop ORFs (default: allow partial/internal ORFs)\n\
+         \x20 --orf-longest-transcript    Restrict ORF search to the longest transcript per gene\n\
+         \x20                            (default: evaluate all isoforms and pick the longest-ORF one)\n\
          \n\
          Notes:\n\
          \x20 - Resume: rerun with the same --output (and same --scratch, if given); stages with .ok\n\
@@ -604,6 +609,7 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
         ));
     }
     let orf_complete_only = cli.bool_flag("--orf-complete-only");
+    let orf_longest_transcript = cli.bool_flag("--orf-longest-transcript");
     let recursive = cli.bool_flag("--recursive");
     let scratch = cli.value_flag("--scratch")?.map(PathBuf::from);
     let path_engine = match cli.value_flag("--path-engine")?.as_deref() {
@@ -652,8 +658,7 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
     let regroup_principal_min_supp = cli.uint_flag("--principal-min-supp", 10u64)?;
     // 互斥（防歧义, 沿 --no-multi-k × --multi-k 先例）: --no-regroup 与任何
     // 显式开启去冗余的旗标同给 = 语义矛盾 → usage 报错。显式 0 截断门不算开启。
-    let supp_affirms =
-        cli.was_given("--principal-min-supp") && regroup_principal_min_supp > 0;
+    let supp_affirms = cli.was_given("--principal-min-supp") && regroup_principal_min_supp > 0;
     if no_regroup && (regroup_flag || regroup_reads || supp_affirms) {
         return Err(CliError::usage(
             "Error, --no-regroup 与 --regroup/--regroup-reads/--principal-min-supp>0 互斥: 前者关闭去冗余交付链, 后者显式开启, 语义矛盾",
@@ -716,7 +721,11 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
     }
     let guided_contig_recruit = match cr_val_opt.as_deref() {
         None => {
-            if no_contig_recruit { ContigRecruitMode::Off } else { ContigRecruitMode::Auto }
+            if no_contig_recruit {
+                ContigRecruitMode::Off
+            } else {
+                ContigRecruitMode::Auto
+            }
         }
         Some("auto") => ContigRecruitMode::Auto,
         Some("on") => ContigRecruitMode::On,
@@ -737,7 +746,11 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
     }
     let guided_contig_bridge = match cb_val_opt.as_deref() {
         None => {
-            if no_contig_bridge { ContigRecruitMode::Off } else { ContigRecruitMode::Auto }
+            if no_contig_bridge {
+                ContigRecruitMode::Off
+            } else {
+                ContigRecruitMode::Auto
+            }
         }
         Some("auto") => ContigRecruitMode::Auto,
         Some("on") => ContigRecruitMode::On,
@@ -756,7 +769,8 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
     let guided_local_k = cli.uint_flag("--guided-local-k", 31usize)?;
     let guided_min_cov = cli.uint_flag("--guided-min-cov", 2u32)?;
     let guided_max_isoforms = cli.uint_flag("--guided-max-isoforms", 10usize)?;
-    let guided_max_reads_per_locus = cli.uint_flag("--guided-max-reads-per-locus", 2_000_000usize)?;
+    let guided_max_reads_per_locus =
+        cli.uint_flag("--guided-max-reads-per-locus", 2_000_000usize)?;
     let guided_contigs = cli.value_flag("--guided-contigs")?.map(PathBuf::from);
     let legacy_inc_novel = cli.bool_flag("--guided-include-novel");
     let no_contig_novel = cli.bool_flag("--no-contig-novel");
@@ -966,7 +980,9 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
         eprintln!("WARNING: --gap-close-spades 在 --recursive 下暂不生效, 忽略");
     }
     let gap_close_spades = if gap_close_spades && left.is_empty() {
-        eprintln!("WARNING: --gap-close-spades 需要 paired-end reads（--left/--right）, 单端数据下忽略");
+        eprintln!(
+            "WARNING: --gap-close-spades 需要 paired-end reads（--left/--right）, 单端数据下忽略"
+        );
         false
     } else {
         gap_close_spades
@@ -1002,33 +1018,66 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
         let guided_flags = [
             ("--miniprot-bin", miniprot_bin_explicit),
             ("--no-miniprot", no_miniprot),
-            ("--miniprot-max-intron", cli.was_given("--miniprot-max-intron")),
-            ("--miniprot-min-contig", cli.was_given("--miniprot-min-contig")),
-            ("--miniprot-keep-frac", cli.was_given("--miniprot-keep-frac")),
+            (
+                "--miniprot-max-intron",
+                cli.was_given("--miniprot-max-intron"),
+            ),
+            (
+                "--miniprot-min-contig",
+                cli.was_given("--miniprot-min-contig"),
+            ),
+            (
+                "--miniprot-keep-frac",
+                cli.was_given("--miniprot-keep-frac"),
+            ),
             ("--guided-seed-k", cli.was_given("--guided-seed-k")),
-            ("--guided-min-anchors", cli.was_given("--guided-min-anchors")),
+            (
+                "--guided-min-anchors",
+                cli.was_given("--guided-min-anchors"),
+            ),
             ("--contig-recruit", contig_recruit_explicit),
             ("--no-contig-recruit", no_contig_recruit),
             ("--contig-bridge", contig_bridge_explicit),
             ("--no-contig-bridge", no_contig_bridge),
-            ("--contig-recruit-min-anchors", cli.was_given("--contig-recruit-min-anchors")),
-            ("--guided-read-min-anchors", cli.was_given("--guided-read-min-anchors")),
+            (
+                "--contig-recruit-min-anchors",
+                cli.was_given("--contig-recruit-min-anchors"),
+            ),
+            (
+                "--guided-read-min-anchors",
+                cli.was_given("--guided-read-min-anchors"),
+            ),
             ("--guided-min-margin", cli.was_given("--guided-min-margin")),
-            ("--guided-cluster-tol", cli.was_given("--guided-cluster-tol")),
+            (
+                "--guided-cluster-tol",
+                cli.was_given("--guided-cluster-tol"),
+            ),
             ("--guided-protein-k", cli.was_given("--guided-protein-k")),
             ("--guided-local-k", cli.was_given("--guided-local-k")),
             ("--guided-min-cov", cli.was_given("--guided-min-cov")),
-            ("--guided-max-isoforms", cli.was_given("--guided-max-isoforms")),
-            ("--guided-max-reads-per-locus", cli.was_given("--guided-max-reads-per-locus")),
+            (
+                "--guided-max-isoforms",
+                cli.was_given("--guided-max-isoforms"),
+            ),
+            (
+                "--guided-max-reads-per-locus",
+                cli.was_given("--guided-max-reads-per-locus"),
+            ),
             ("--guided-contigs", cli.was_given("--guided-contigs")),
-            ("--guided-include-novel", cli.was_given("--guided-include-novel")),
+            (
+                "--guided-include-novel",
+                cli.was_given("--guided-include-novel"),
+            ),
             ("--contig-novel", contig_novel_explicit),
             ("--no-contig-novel", no_contig_novel),
             ("--novel-min-len", novel_min_len_explicit),
             ("--novel-max-main-overlap", novel_max_overlap_explicit),
             ("--guided-engine", guided_engine_explicit),
             ("--guided-ref-weight", cli.was_given("--guided-ref-weight")),
-            ("--guided-witness-cov", cli.was_given("--guided-witness-cov")),
+            (
+                "--guided-witness-cov",
+                cli.was_given("--guided-witness-cov"),
+            ),
             ("--no-unrec-rescue", no_unrec_rescue),
             ("--unrec-min-contig", cli.was_given("--unrec-min-contig")),
         ];
@@ -1046,12 +1095,14 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
     } else {
         if ref_gene_map.is_some() && gff.is_some() {
             return Err(CliError::usage(
-                "Error, --ref-gene-map 仅用于参考转录本/CDS FASTA 模式（--ref 不带 --gff）".to_string(),
+                "Error, --ref-gene-map 仅用于参考转录本/CDS FASTA 模式（--ref 不带 --gff）"
+                    .to_string(),
             ));
         }
         if recursive {
             return Err(CliError::usage(
-                "Error, --ref 有参模式与 --recursive 互斥（有参模式本身已按参考位点分箱）".to_string(),
+                "Error, --ref 有参模式与 --recursive 互斥（有参模式本身已按参考位点分箱）"
+                    .to_string(),
             ));
         }
         if path_engine != PathEngine::Classic {
@@ -1059,7 +1110,10 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
                 "Error, --ref 有参模式与 --path-engine gtasm/rnaspades 暂不支持组合".to_string(),
             ));
         }
-        if cli.was_given("--gap-close-spades") || cli.was_given("--graph-clean-rnaspades") || cli.was_given("--stitch") {
+        if cli.was_given("--gap-close-spades")
+            || cli.was_given("--graph-clean-rnaspades")
+            || cli.was_given("--stitch")
+        {
             eprintln!("WARNING: --gap-close-spades / --graph-clean-rnaspades / --stitch 在 --ref 有参模式下不生效，忽略");
         }
         if !(15..=31).contains(&guided_seed_k) {
@@ -1069,7 +1123,8 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
         }
         if guided_min_anchors < 1 || guided_read_min_anchors < 1 {
             return Err(CliError::usage(
-                "Error, --guided-min-anchors and --guided-read-min-anchors must be >= 1".to_string(),
+                "Error, --guided-min-anchors and --guided-read-min-anchors must be >= 1"
+                    .to_string(),
             ));
         }
         if !guided_min_margin.is_finite() || guided_min_margin <= 0.0 {
@@ -1118,10 +1173,14 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
             ));
         }
         if !guided_ref_weight.is_finite() || guided_ref_weight < 0.0 {
-            return Err(CliError::usage("Error, --guided-ref-weight must be >= 0".to_string()));
+            return Err(CliError::usage(
+                "Error, --guided-ref-weight must be >= 0".to_string(),
+            ));
         }
         if guided_witness_cov < 1 {
-            return Err(CliError::usage("Error, --guided-witness-cov must be >= 1".to_string()));
+            return Err(CliError::usage(
+                "Error, --guided-witness-cov must be >= 1".to_string(),
+            ));
         }
         if !miniprot_keep_frac.is_finite() || !(0.0..=1.0).contains(&miniprot_keep_frac) {
             return Err(CliError::usage(
@@ -1129,8 +1188,16 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
             ));
         }
     }
-    let gap_close_spades = if ref_path.is_some() { false } else { gap_close_spades };
-    let graph_clean_rnaspades = if ref_path.is_some() { false } else { graph_clean_rnaspades };
+    let gap_close_spades = if ref_path.is_some() {
+        false
+    } else {
+        gap_close_spades
+    };
+    let graph_clean_rnaspades = if ref_path.is_some() {
+        false
+    } else {
+        graph_clean_rnaspades
+    };
     let stitch = if ref_path.is_some() { false } else { stitch };
 
     Ok(OhoutransArgs {
@@ -1186,6 +1253,7 @@ pub fn parse_args(argv: &[String]) -> Result<OhoutransArgs, CliError> {
         orf,
         orf_min_aa,
         orf_complete_only,
+        orf_longest_transcript,
         scratch,
         recursive,
         path_engine,
@@ -1309,7 +1377,10 @@ mod tests {
         .unwrap();
         assert_eq!(a.regroup_principal_min_len, 300);
         assert_eq!(a.regroup_principal_min_supp, 5);
-        assert!(a.regroup_reads, "min-supp>0 一律隐含 reads 通道（票数来源）");
+        assert!(
+            a.regroup_reads,
+            "min-supp>0 一律隐含 reads 通道（票数来源）"
+        );
         // 转正默认链: 裸 argv = regroup + reads + 500/10
         let a = parse_args(&argv(&[])).unwrap();
         assert!(a.regroup);
@@ -1352,7 +1423,14 @@ mod tests {
         assert!(a.gap_close_spades);
         // 单端 + flag → 警告并置关（SPAdes "no paired-end libraries" 语义）
         let se: Vec<String> = [
-            "--seqType", "fq", "--single", "s.fq", "--max_memory", "2G", "--output", "out",
+            "--seqType",
+            "fq",
+            "--single",
+            "s.fq",
+            "--max_memory",
+            "2G",
+            "--output",
+            "out",
             "--gap-close-spades",
         ]
         .iter()
@@ -1540,7 +1618,10 @@ mod tests {
         let a = parse_args(&argv(&["--KMER_SIZE", "31"])).unwrap();
         assert_eq!(a.multi_k, None);
         assert_eq!(a.kmer_size, 31);
-        assert!(parse_args(&argv(&["__KMER_SIZE", "31"])).unwrap().multi_k.is_none());
+        assert!(parse_args(&argv(&["__KMER_SIZE", "31"]))
+            .unwrap()
+            .multi_k
+            .is_none());
         // 警告文案（resolve_multi_k 纯函数断言）: 提示可用 --multi-k
         let (mk, warns) =
             resolve_multi_k(None, false, true, 31, PathEngine::Classic, false).unwrap();
@@ -1556,14 +1637,21 @@ mod tests {
     #[test]
     fn gtasm_engine_special_case() {
         // gtasm + 未显式 --multi-k → 强制单 k + 回退警告
-        let a = parse_args(&argv(&["--path-engine", "gtasm", "--gt-weights", "/tmp/m.gtw"]))
-            .unwrap();
+        let a = parse_args(&argv(&[
+            "--path-engine",
+            "gtasm",
+            "--gt-weights",
+            "/tmp/m.gtw",
+        ]))
+        .unwrap();
         assert_eq!(a.multi_k, None);
         let (mk, warns) =
             resolve_multi_k(None, false, false, 25, PathEngine::Gtasm, false).unwrap();
         assert_eq!(mk, None);
         assert!(
-            warns.iter().any(|w| w.contains("gtasm") && w.contains("回退")),
+            warns
+                .iter()
+                .any(|w| w.contains("gtasm") && w.contains("回退")),
             "{warns:?}"
         );
         // 显式 --multi-k + gtasm → 允许 + 未验证警告
@@ -1577,20 +1665,27 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(a.multi_k, Some(MultiK::List(vec![29, 37])));
-        let (mk, warns) =
-            resolve_multi_k(Some(MultiK::Auto), false, false, 25, PathEngine::Gtasm, false)
-                .unwrap();
+        let (mk, warns) = resolve_multi_k(
+            Some(MultiK::Auto),
+            false,
+            false,
+            25,
+            PathEngine::Gtasm,
+            false,
+        )
+        .unwrap();
         assert_eq!(mk, Some(MultiK::Auto));
         assert!(
-            warns.iter().any(|w| w.contains("gtasm") && w.contains("未验证")),
+            warns
+                .iter()
+                .any(|w| w.contains("gtasm") && w.contains("未验证")),
             "{warns:?}"
         );
         // classic / rnaspades 引擎不受此限: 缺省仍 auto
         let a = parse_args(&argv(&["--path-engine", "rnaspades"])).unwrap();
         assert_eq!(a.multi_k, Some(MultiK::Auto));
         // gtasm + --no-multi-k → 单 k 无警告（用户显式选择, 非回退）
-        let (mk, warns) =
-            resolve_multi_k(None, true, false, 25, PathEngine::Gtasm, false).unwrap();
+        let (mk, warns) = resolve_multi_k(None, true, false, 25, PathEngine::Gtasm, false).unwrap();
         assert_eq!(mk, None);
         assert!(warns.is_empty());
     }
@@ -1652,7 +1747,15 @@ mod tests {
     fn max_memory_error_message_clean_and_strict() {
         let a = parse_args(&argv(&[])).unwrap();
         assert_eq!(a.max_memory, 2 * 1024 * 1024 * 1024);
-        for bad in ["0G", "0g", "1.5G", "10M", "G", "-4G", "18446744073709551615G"] {
+        for bad in [
+            "0G",
+            "0g",
+            "1.5G",
+            "10M",
+            "G",
+            "-4G",
+            "18446744073709551615G",
+        ] {
             let mut v = argv(&[]);
             let pos = v.iter().position(|x| x == "--max_memory").unwrap();
             v[pos + 1] = bad.to_string();
@@ -1664,7 +1767,11 @@ mod tests {
                 e.msg
             );
             assert!(e.msg.contains(bad), "error echoes bad value: {}", e.msg);
-            assert!(e.msg.contains("32G"), "error gives valid example: {}", e.msg);
+            assert!(
+                e.msg.contains("32G"),
+                "error gives valid example: {}",
+                e.msg
+            );
         }
         assert_eq!(parse_max_memory("32g").unwrap(), 32 * 1024 * 1024 * 1024);
     }
@@ -1700,19 +1807,51 @@ mod contig_bridge_tests {
 
     fn parse_with(extra: &[&str]) -> Result<OhoutransArgs, CliError> {
         let base = [
-            "--seqType", "fq", "--left", "r1.fq", "--right", "r2.fq",
-            "--max_memory", "16G", "--output", "out", "--ref", "ref.fa",
+            "--seqType",
+            "fq",
+            "--left",
+            "r1.fq",
+            "--right",
+            "r2.fq",
+            "--max_memory",
+            "16G",
+            "--output",
+            "out",
+            "--ref",
+            "ref.fa",
         ];
-        let argv: Vec<String> = base.iter().chain(extra.iter()).map(|s| s.to_string()).collect();
+        let argv: Vec<String> = base
+            .iter()
+            .chain(extra.iter())
+            .map(|s| s.to_string())
+            .collect();
         parse_args(&argv)
     }
 
     #[test]
     fn contig_bridge_parse_modes_and_conflicts() {
-        assert_eq!(parse_with(&[]).unwrap().guided_contig_bridge, ContigRecruitMode::Auto);
-        assert_eq!(parse_with(&["--contig-bridge", "on"]).unwrap().guided_contig_bridge, ContigRecruitMode::On);
-        assert_eq!(parse_with(&["--contig-bridge", "off"]).unwrap().guided_contig_bridge, ContigRecruitMode::Off);
-        assert_eq!(parse_with(&["--no-contig-bridge"]).unwrap().guided_contig_bridge, ContigRecruitMode::Off);
+        assert_eq!(
+            parse_with(&[]).unwrap().guided_contig_bridge,
+            ContigRecruitMode::Auto
+        );
+        assert_eq!(
+            parse_with(&["--contig-bridge", "on"])
+                .unwrap()
+                .guided_contig_bridge,
+            ContigRecruitMode::On
+        );
+        assert_eq!(
+            parse_with(&["--contig-bridge", "off"])
+                .unwrap()
+                .guided_contig_bridge,
+            ContigRecruitMode::Off
+        );
+        assert_eq!(
+            parse_with(&["--no-contig-bridge"])
+                .unwrap()
+                .guided_contig_bridge,
+            ContigRecruitMode::Off
+        );
         assert!(parse_with(&["--contig-bridge", "bad"]).is_err());
         assert!(parse_with(&["--contig-bridge", "on", "--no-contig-bridge"]).is_err());
     }
@@ -1725,17 +1864,30 @@ mod contig_bridge_tests {
     }
 }
 
-
 #[cfg(test)]
 mod contig_novel_tests {
     use super::*;
 
     fn parse_with(extra: &[&str]) -> Result<OhoutransArgs, CliError> {
         let base = [
-            "--seqType", "fq", "--left", "r1.fq", "--right", "r2.fq",
-            "--max_memory", "16G", "--output", "out", "--ref", "ref.fa",
+            "--seqType",
+            "fq",
+            "--left",
+            "r1.fq",
+            "--right",
+            "r2.fq",
+            "--max_memory",
+            "16G",
+            "--output",
+            "out",
+            "--ref",
+            "ref.fa",
         ];
-        let argv: Vec<String> = base.iter().chain(extra.iter()).map(|s| s.to_string()).collect();
+        let argv: Vec<String> = base
+            .iter()
+            .chain(extra.iter())
+            .map(|s| s.to_string())
+            .collect();
         parse_args(&argv)
     }
 
@@ -1756,7 +1908,12 @@ mod contig_novel_tests {
 
         let off = parse_with(&["--contig-novel", "off"]).unwrap();
         assert_eq!(off.guided_novel_in_main, ContigRecruitMode::Off);
-        assert_eq!(parse_with(&["--no-contig-novel"]).unwrap().guided_novel_in_main, ContigRecruitMode::Off);
+        assert_eq!(
+            parse_with(&["--no-contig-novel"])
+                .unwrap()
+                .guided_novel_in_main,
+            ContigRecruitMode::Off
+        );
 
         let custom = parse_with(&["--contig-novel", "auto", "--novel-min-len", "750"]).unwrap();
         assert_eq!(custom.novel_min_len, 750);
@@ -1768,10 +1925,23 @@ mod contig_novel_tests {
     fn legacy_include_novel_backwards_compatible() {
         let legacy = parse_with(&["--guided-include-novel"]).unwrap();
         assert_eq!(legacy.guided_novel_in_main, ContigRecruitMode::On);
-        assert_eq!(legacy.novel_min_len, 0, "旧旗标未指定 --novel-min-len 时保持全量并入");
-        assert!((legacy.novel_max_main_overlap - 1.0).abs() < 1e-12, "旧旗标未指定重叠上限时保持关闭过滤");
+        assert_eq!(
+            legacy.novel_min_len, 0,
+            "旧旗标未指定 --novel-min-len 时保持全量并入"
+        );
+        assert!(
+            (legacy.novel_max_main_overlap - 1.0).abs() < 1e-12,
+            "旧旗标未指定重叠上限时保持关闭过滤"
+        );
 
-        let explicit_len = parse_with(&["--guided-include-novel", "--novel-min-len", "500", "--novel-max-main-overlap", "0.4"]).unwrap();
+        let explicit_len = parse_with(&[
+            "--guided-include-novel",
+            "--novel-min-len",
+            "500",
+            "--novel-max-main-overlap",
+            "0.4",
+        ])
+        .unwrap();
         assert_eq!(explicit_len.guided_novel_in_main, ContigRecruitMode::On);
         assert_eq!(explicit_len.novel_min_len, 500);
         assert!((explicit_len.novel_max_main_overlap - 0.4).abs() < 1e-12);
@@ -1795,10 +1965,20 @@ mod contig_novel_tests {
     #[test]
     fn classic_denovo_ignores_contig_novel_with_warning() {
         let argv = vec![
-            "--seqType".to_string(), "fq".to_string(), "--left".to_string(), "r1.fq".to_string(),
-            "--right".to_string(), "r2.fq".to_string(), "--max_memory".to_string(), "16G".to_string(),
-            "--output".to_string(), "out".to_string(),
-            "--contig-novel".to_string(), "on".to_string(), "--novel-min-len".to_string(), "700".to_string(),
+            "--seqType".to_string(),
+            "fq".to_string(),
+            "--left".to_string(),
+            "r1.fq".to_string(),
+            "--right".to_string(),
+            "r2.fq".to_string(),
+            "--max_memory".to_string(),
+            "16G".to_string(),
+            "--output".to_string(),
+            "out".to_string(),
+            "--contig-novel".to_string(),
+            "on".to_string(),
+            "--novel-min-len".to_string(),
+            "700".to_string(),
         ];
         let a = parse_args(&argv).unwrap();
         assert!(a.ref_path.is_none());
