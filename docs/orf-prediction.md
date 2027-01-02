@@ -71,7 +71,20 @@ ORF 枚举本身对齐 TransDecoder `Longest_orf.pm`：正反两条链 6 个阅�
 | brap | 91.9% | **92.4%** | 92.6% |
 | chir | 89.6% | **90.5%** | 89.6% |
 
-polish 统计（brap/chir）：brap 修复 1,177 条编码代表转录本 / 1,298 edits（splice 446、F 463、G 389），chir 1,197 tx / 1,343 edits（splice 706、F 214、G 423）；brap 全流程（含 miniprot）约 14.3s、chir 约 8.6s（不含 polish 的纯 Rust ORF 约 2.4s/1.2s）。13 物种均值 93.22%（own）/90.62%（Atha）以上表未 polish 口径测得；polish 会在此基础上进一步提高（brap/chir 已各自 +0.5/+0.9pp）。
+polish 统计（brap/chir）：brap 修复 1,177 条编码代表转录本 / 1,298 edits（splice 446、F 463、G 389），chir 1,197 tx / 1,343 edits（splice 706、F 214、G 423）；brap 全流程（含 miniprot）约 14.3s、chir 约 8.6s（不含 polish 的纯 Rust ORF 约 2.4s/1.2s）。
+
+### 3) `--ref` polish 后全 13 物种默认结果（当前内置默认）**
+
+| 方法（ohoutrans） | own-ref mean C% | own-ref median | Atha-ref mean C% | Atha-ref median |
+|---|---:|---:|---:|---:|
+| **内置 ORF 默认（跨 isoform 选优 + `--ref` 参考蛋白 polish）** | **93.88**（89.8–97.1） | **94.0** | **92.04**（86.3–97.1） | **92.6** |
+| 内置 ORF（未 polish，纯 Rust de novo 等价路径） | 93.22（88.8–96.0） | 93.7 | 90.62（84.9–96.0） | 90.9 |
+| transcript BUSCO（每基因最长转录本基线） | 93.95 | 94.5 | 93.86 | 94.5 |
+| RefAnno 3-way 合并（raw longest） | 90.32 | 91.1 | 89.72 | 90.0 |
+| ANNEVO（raw longest） | 89.16 | 90.0 | 87.93 | 88.2 |
+| Perl TransDecoder（raw longest） | 77.22 | 77.6 | 75.76 | 77.1 |
+
+逐物种 polished C%（own-ref / Atha-ref）：aalp 94.8/92.8、aara 94.7/91.2、ahal 96.2/95.0、alyr 94.0/92.6、atha 97.1/97.1、boler 93.7/93.1、brap 92.4/90.5、bstr 96.0/93.5、chir 90.5/86.3、crub 95.0/92.6、esal 93.1/90.4、rsat 89.8/90.6、thass 93.2/90.8。
 
 - brap 全 fasta 235,069 条 isoform / 34,671 基因约 **2.4s**（节点多线程运行）；chir 121,389 条 isoform / 21,167 基因约 **1.2s**。
 - 候选筛选字段与 partial 标记均在 `orf.tsv` / GFF 中可审计；`selected_non-longest isoform` 数量在 stderr 汇总行输出。
