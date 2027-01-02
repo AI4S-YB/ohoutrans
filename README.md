@@ -222,7 +222,7 @@ python3 scripts/rescue_cds.py --fasta polished.fa --gff predictions.gff \
 
 ## 四、能力的变化（版本迭代）
 
-### 当前主线（main 分支，v0.8.1）
+### 当前主线（main 分支，v0.9.0）
 
 - **内置纯 Rust ORF 预测（TransDecoder_rs 轻量版，默认开启）**：每次运行自动产出每基因最长转录本、编码代表转录本及最长 ORF 的蛋白/CDS/GFF/审计表（`.longest.fa` / `.orf.transcripts.fa` / `.orf.pep.fa` / `.orf.cds.fa` / `.orf.gff3` / `.orf.tsv`）；默认跨全部 isoform 选最长 ORF 编码代表（`--orf-longest-transcript` 回退严格最长），未 polish 基础 13 物种 own-ref **93.22%** / Atha **90.62%**，叠加 `--ref` 参考蛋白 polish 默认后 **own-ref 93.88%（中位 94.0%）/ Atha-ref 92.04%（中位 92.6%）**（均超过 raw RefAnno 3-way 合并 90.32%/89.72%、ANNEVO 89.16%/87.93%、Perl TransDecoder 77.22%/75.76%，own-ref 接近 transcript BUSCO 93.95%）；brap 92.4% / chir 90.5%，brap 235k isoform ~2.4s；`--ref` 模式默认再跑纯 Rust 参考蛋白 miniprot polish（F/G 移码修复 + ≥20bp 滞留内含子剪除，`--no-orf-polish` 关闭），brap 升至 92.4% / chir 90.5%（与 Python polish 验证逐条一致）；规则对齐 TransDecoder LongOrfs（`--orf-longest-transcript` 下蛋白序列 99.96%+ 一致、BUSCO 与 Perl TD 相同），详见 [`docs/orf-prediction.md`](docs/orf-prediction.md)。
 - **下游转录本修复与 CDS 边界救援脚本（默认推荐）**：新增 `scripts/polish_transcripts.py`（按参考蛋白 `miniprot --trans` 在核酸层修复 1–2bp 移码，默认剪除 ≥20bp 滞留短内含子）与 `scripts/rescue_cds.py`（ANNEVO GFF 边界救援，默认允许并标注 partial ORF）。本种参考 + ohoutrans 蛋白 BUSCO：brap 88.0% → **92.6%**、chir 83.6% → **89.6%**（vs 原始 ANNEVO）；详见 [`docs/transcript-polish.md`](docs/transcript-polish.md)。
@@ -238,6 +238,7 @@ python3 scripts/rescue_cds.py --fasta polished.fa --gff predictions.gff \
 
 | 版本 | 日期 | 核心能力变化 |
 |---|---|---|
+| `v0.9.0` | 2027-01-02 | **内置纯 Rust ORF（TransDecoder_rs 轻量版）+ 参考蛋白 polish + 下游修复脚本**：每次运行默认产出每基因最长转录本、编码代表转录本及最长 ORF 的蛋白/CDS/GFF/审计表（`.longest.fa` / `.orf.transcripts.fa` / `.orf.pep.fa` / `.orf.cds.fa` / `.orf.gff3` / `.orf.tsv`）；默认跨全部 isoform 选最长 ORF 编码代表（`--orf-longest-transcript` 回退严格最长）；`--ref` 模式默认附加纯 Rust 参考蛋白 miniprot polish（F/G 移码修复 + ≥20bp 滞留内含子剪除，`--no-orf-polish` 关闭）。13 物种蛋白 BUSCO（embryophyta_odb10）：own-ref 均值 **93.88%**（中位 94.0）、Atha-ref 均值 **92.04%**（中位 92.6），超过 raw RefAnno 3-way 合并（90.32%/89.72%）、ANNEVO（89.16%/87.93%）和 Perl TransDecoder（77.22%/75.76%），own-ref 接近 transcript BUSCO 93.95%；brap 92.4% / chir 90.5%；brap 235k isoform 纯 ORF ~2.4s、含 polish ~14s。新增 `scripts/polish_transcripts.py`（默认剪滞留内含子+修移码）与 `scripts/rescue_cds.py`（ANNEVO CDS 边界救援，默认允许并标注 partial ORF），详见 `docs/orf-prediction.md` 与 `docs/transcript-polish.md`。 |
 | `v0.8.1` | 2026-12-31 | **线程上限修复**：`--ref` 有参模式的参考锚点索引（`LocusIndex`）与蛋白锚点索引（`ProteinIndex`）构建纳入 `--CPU` 局部 rayon 池（`pool.install`），避免触发 rayon 默认全局池按物理核数（如 128）初始化 worker 并常驻到进程退出、导致进程线程数远超 `--CPU`；默认输出序列与结果保持不变。 |
 | `v0.8.0` | 2026-12-29 | **更名 `ohoutrans` 并新增参考引导有参模式 `--ref`（推荐）**：三通道定位 + reads 招募 + 局部位点组装 + 未招募救援 + 干净 novel 默认并入，四档参考 BUSCO `C` 达 **89.5%–94.0%**（本种/近缘 92.7%–94.0%，跨属 89.5%），全部高于纯无参 86.1%，附 `gene_manifest.tsv` / `gene_trans_map` 与可选 `graph` 引擎；产物后缀改为 `.ohoutrans.*`，提供 Conda 一键部署。**性能与内存**：`--inchworm_cpu` 默认跟随 `--CPU`（24 线程 IRKE 提速约 2.14×），`33..=64` 分片窄表直通计数与零拷贝 IRKE 目录使前端计数+两轮 IRKE 峰值 RSS 从 **37.40 GiB 降至 23.40 GiB（−37.4%）**。 |
 | `v0.7.0` | 2026-10-29 | **去冗余交付链 `regroup` 默认开启**：按家族拆分、原始 reads 投票选代表，同时交付 `principal.fa`（代表集）与全集；支持 `--no-regroup` 等调档。（此 tag 二进制输出后缀仍是旧的 `.Trinity.*`） |
