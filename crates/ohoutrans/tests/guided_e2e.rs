@@ -525,6 +525,10 @@ fn genome_gff_multi_isoform_paralog_minus_unexpressed_and_novel() {
 
         // manifest 检查
         let stem = final_fa.file_name().unwrap().to_str().unwrap().strip_suffix(".fasta").unwrap().to_string();
+        for suf in ["longest.fa", "orf.transcripts.fa", "orf.pep.fa", "orf.cds.fa", "orf.gff3", "orf.tsv"] {
+            let p = out.parent().unwrap().join(format!("{stem}.{suf}"));
+            assert!(p.is_file(), "missing built-in ORF output: {}", p.display());
+        }
         let manifest = fs::read_to_string(out.parent().unwrap().join(format!("{stem}.gene_manifest.tsv"))).unwrap();
         let mut status_of = std::collections::HashMap::new();
         let mut ntx_of = std::collections::HashMap::new();

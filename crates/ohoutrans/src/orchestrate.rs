@@ -854,6 +854,7 @@ pub fn run_ohoutrans(args: &OhoutransArgs) -> Result<PathBuf, CommonError> {
     // ---- 7.6 输出层严格家族拆分（Rust 版扩展, --regroup 开启; 旗标关时
     // 零副作用, 默认路径逐字节不变）----
     maybe_regroup(&final_fa, args, &round_dir)?;
+    crate::orf::maybe_write_orf_outputs(&final_fa, args)?;
 
     // ---- 8. 收尾清理（原版 unlink both.fa/left.fa/right.fa 与 jellyfish
     // 中间物; `--no_cleanup` 保留全部）。保守集合: 只删明确知道的中间物,
@@ -1240,6 +1241,7 @@ fn run_recursive(
     )?;
     // 输出层严格家族拆分（Rust 版扩展, --regroup 开启; 与 classic 尾段同一接线）
     maybe_regroup(&final_fa, args, workdir)?;
+    crate::orf::maybe_write_orf_outputs(&final_fa, args)?;
 
     // 收尾清理与 classic 相同集合（mini.fa 与 chrysalis 产物保留——断点依赖）。
     if !args.no_cleanup {

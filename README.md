@@ -100,6 +100,12 @@ ohoutrans --seqType fq --left R1.fq.gz --right R2.fq.gz \
 | `sample.ohoutrans.fasta` | **全量转录本集（不去冗余）**：保留所有 isoform 与候选。适合建库定量、可变剪接分析；有参模式下记录名为 `<gene_id>_i1`、`<gene_id>_i2`…… |
 | `sample.ohoutrans.family_map` | 两列 TSV：`家族ID<TAB>转录本名`，`principal.fa` 序列名前缀即家族 ID |
 | `sample.ohoutrans.fasta.gene_trans_map` | 两列 TSV：`基因ID<TAB>转录本名`，可直接供下游 `regroup` 等流程使用 |
+| `sample.ohoutrans.longest.fa` | **每基因最长转录本**（内置 ORF 阶段默认产出；按 `gene_trans_map` 的 gene_id 分组、等长按 transcript 名升序） |
+| `sample.ohoutrans.orf.transcripts.fa` | 每基因选中的**编码代表转录本**（默认从全部 isoform 中选最长 ORF 的转录本；无 ORF 时回退最长；`--ref` 下默认再做参考蛋白 miniprot polish；`--orf-longest-transcript` 回退严格最长） |
+| `sample.ohoutrans.orf.pep.fa` | 编码代表转录本最长 ORF 的翻译蛋白（默认 `--orf` 开启；不含末端 `*`） |
+| `sample.ohoutrans.orf.cds.fa` | 对应 CDS 核酸（与蛋白同向；complete ORF 含末端 stop 密码子） |
+| `sample.ohoutrans.orf.gff3` | 转录本坐标上的 `gene`/`mRNA`/`exon`/`CDS`（partial CDS 标 `5_prime_partial`/`3_prime_partial`） |
+| `sample.ohoutrans.orf.tsv` | 每基因一行 ORF 审计表（长度/isoform 数/是否最长/polished/polish_edits/类型/链/坐标/protein_len/start&stop） |
 
 - 加 `--no-regroup`：只产出 `.ohoutrans.fasta` 与 `.ohoutrans.fasta.gene_trans_map` 两个文件。
 - **有参模式额外侧车文件**（都以 `sample.ohoutrans.` 为前缀）：
@@ -126,7 +132,18 @@ ohoutrans --seqType fq --left R1.fq.gz --right R2.fq.gz \
 - **跨属远缘参考 `--ref` 与无参互有胜负、互补更强**：跨属在 Stage 3c 宽松定位与 novel 并入下 `C` 为 **89.5%**（`S` 86.1% 与无参持平、`F` 3.9% 远低于无参 7.6%；`D` 3.4% 与 `M` 6.6% 略高于无参的 2.0% / 6.3%），蛋白 `id95` 达 **77.14%**、BAM 支撑 **89.45%**（本轮重叠过滤下跨属 `C/D/F/M` 整数与上版逐字不变）。
 - **互补性与结构口径**：无参与本种有参完整 BUSCO 互补进一步增强（无参独有 50 个、本种有参独有 164 个，**并集 1,554 / 96.3%**）；跨属有参与无参同样互补（跨属独有完整 **154 个**、无参独有 **99 个**，**并集 1,544 / 95.7%**）。本种精确内含子链占比 **31.19%**（仍高于 StringTie 30.41%）。最长集因默认纳入过滤后的 novel 基因，条数增至 23.4k–25.5k、N50 为 1,876–1,989 bp（原始 contig 长度分布所致，属真实样本序列）。四档经 BUSCO JSON 与 `full_table.tsv` 双重核对，机制与消融取舍见 [`docs/guided-benchmark.md`](docs/guided-benchmark.md) 第十节。
 
-### 5. 下游注释：转录本修复 + CDS 边界救援（推荐默认）
+### 5. 内置 ORF 预测（默认开启，TransDecoder_rs 轻量版）
+
+传统需要外挂 Perl TransDecoder LongOrfs 才能在转录本上产出最长 ORF/蛋白/CDS；ohoutrans 现内置纯 Rust ORF 阶段，默认每次运行都会写出 `<stem>.longest.fa`、`.orf.transcripts.fa`、`.orf.pep.fa`、`.orf.cds.fa`、`.orf.gff3`、`.orf.tsv`（无需 Perl/ANNEVO/外部依赖）：
+
+- 规则对齐 TransDecoder LongOrfs：正反链 6 框、默认允许 partial/internal stop-to-stop ORF、默认 `--orf-min-aa 100`（与 `-m` 同口径）；
+- **默认跨 isoform 选优**：每基因对全部 isoform 求最长 ORF，选蛋白最长的转录本作为编码代表（`orf.transcripts.fa`）；`longest.fa` 仍单独保留真正最长转录本。`--orf-longest-transcript` 可回退严格“最长转录本→最长 ORF”；
+- **`--ref` 参考蛋白 polish（默认开）**：用参考 `RefCatalog` 的 `ref_protein` 运行 `miniprot --trans`，Pure Rust 解析 `cs:Z` 修复 1–2bp 移码（F 删除 / G 补密码子）并剪除 ≥20bp 滞留短内含子，然后在修复后的转录本上重新求最长 ORF；`--no-orf-polish` 可关闭。brap/chir 上 Rust 输出与 Python polish 校验逐条一致，BUSCO 从 91.9%/89.6% 提升到 **92.4%/90.5%**（brap 接近 polish+ANNEVO+rescue 的 92.6%，chir 已超过 90.3% transcript BUSCO）；
+- 参数：`--no-orf` 关闭、`--orf-min-aa <N>` 调阈值、`--orf-complete-only` 只保留完整 ATG..stop ORF、`--orf-longest-transcript` 回退严格最长模式、`--orf-polish` / `--no-orf-polish`（默认开）；
+- 实测（embryophyta_odb10 蛋白 BUSCO）：raw full fasta 上默认跨 isoform 选优 **13 物种 own-ref 平均 93.22%**（中位 93.7%，范围 88.8–96.0%）、**Atha-ref 平均 90.62%**（中位 90.9%，范围 84.9–96.0%），两套参考均超过 raw RefAnno 3-way 合并（own **90.32%** / Atha **89.72%**）、ANNEVO（89.16%/87.93%）和 Perl TransDecoder（77.22%/75.76%），own-ref 接近 transcript BUSCO 93.95%（Atha 93.86%）；其中 brap **91.9%**、chir **89.6%**（超过 raw RefAnno 合并 89.0/85.1，brap 接近 polish+ANNEVO+rescue 最佳 92.6%，chir 持平 89.6%）；brap 235,069 条 isoform 约 2.4s；规则等价性上，与 Perl TD per-gene 最长 ORF 蛋白序列 99.96%+ 一致（`--orf-longest-transcript`；仅等长 tie 差异），BUSCO 在 raw longest 80.2/60.0、polish 后 91.8/88.8 与 Perl TD 完全一致；
+- 注意：这是 LongOrfs 等价的最长 ORF 预测（不做 Pfam 域筛选）；GFF/TSV 会标注 partial。详细规则、验证与产物见 [`docs/orf-prediction.md`](docs/orf-prediction.md)。
+
+### 6. 下游注释：转录本修复 + CDS 边界救援（推荐默认）
 
 > 如果你要把 ohoutrans 转录本进一步做蛋白编码注释（如 ANNEVO）或蛋白 BUSCO，建议先跑仓库自带后处理脚本；不改动原始输出，所有编辑都有审计表。
 
@@ -144,7 +161,7 @@ python3 scripts/rescue_cds.py --fasta polished.fa --gff predictions.gff \
 
 注意：`miniprot` 为推荐外部工具（0.18）；G token 插入按参考蛋白 AA 选密码子补齐，远缘参考/正式发表前建议用 reads 复核编辑，并区分 partial CDS。
 
-### 6. 断点续跑与必避的坑
+### 7. 断点续跑与必避的坑
 
 - **断点续跑**：用**同一个 `--output`**（若指定过 `--scratch` 也用同一个）重跑同一命令，已完成的 `.ok` 阶段直接跳过。`.ok` **不核对参数是否改变**——换了输入或上游参数要换 `--output` 或先删掉旧断点/中间目录（有参切换 `--ref`/`--gff` 有防串保护；有参重算救援或局部组装会自动复用前置定位与 `bins/`）。
 - **`--scratch` 尽量显式给大硬盘目录**：默认在 `${TMPDIR:-/tmp}` 下按输出路径哈希建目录。如果 `/tmp` 是 tmpfs（内存盘），几十 GB 中间文件直接吃内存导致 OOM；显式指定 `--scratch` 后程序不再做空间预检也不自动换目录。
@@ -207,6 +224,7 @@ python3 scripts/rescue_cds.py --fasta polished.fa --gff predictions.gff \
 
 ### 当前主线（main 分支，v0.8.1）
 
+- **内置纯 Rust ORF 预测（TransDecoder_rs 轻量版，默认开启）**：每次运行自动产出每基因最长转录本、编码代表转录本及最长 ORF 的蛋白/CDS/GFF/审计表（`.longest.fa` / `.orf.transcripts.fa` / `.orf.pep.fa` / `.orf.cds.fa` / `.orf.gff3` / `.orf.tsv`）；默认跨全部 isoform 选最长 ORF 编码代表（`--orf-longest-transcript` 回退严格最长），**13 物种 own-ref 平均蛋白 BUSCO 93.22%**、**Atha-ref 90.62%**（均超过 raw RefAnno 3-way 合并 90.32%/89.72%、ANNEVO 89.16%/87.93%、Perl TransDecoder 77.22%/75.76%，own-ref 接近 transcript BUSCO 93.95%）；brap 91.9% / chir 89.6%，brap 235k isoform ~2.4s；`--ref` 模式默认再跑纯 Rust 参考蛋白 miniprot polish（F/G 移码修复 + ≥20bp 滞留内含子剪除，`--no-orf-polish` 关闭），brap 升至 92.4% / chir 90.5%（与 Python polish 验证逐条一致）；规则对齐 TransDecoder LongOrfs（`--orf-longest-transcript` 下蛋白序列 99.96%+ 一致、BUSCO 与 Perl TD 相同），详见 [`docs/orf-prediction.md`](docs/orf-prediction.md)。
 - **下游转录本修复与 CDS 边界救援脚本（默认推荐）**：新增 `scripts/polish_transcripts.py`（按参考蛋白 `miniprot --trans` 在核酸层修复 1–2bp 移码，默认剪除 ≥20bp 滞留短内含子）与 `scripts/rescue_cds.py`（ANNEVO GFF 边界救援，默认允许并标注 partial ORF）。本种参考 + ohoutrans 蛋白 BUSCO：brap 88.0% → **92.6%**、chir 83.6% → **89.6%**（vs 原始 ANNEVO）；详见 [`docs/transcript-polish.md`](docs/transcript-polish.md)。
 - **项目与产物更名**：二进制、crate 与默认产物后缀统一为 `ohoutrans`（如 `*.ohoutrans.fasta` / `*.ohoutrans.principal.fa`，旧版 `.Trinity.*` 后缀已替换）。**老脚本若写死 `.Trinity.*` 路径需同步改**（v0.7.0 及更早 tag 编译出的二进制仍是旧后缀）。
 - **一键部署与 CLI 自检**：新增 `environment.yml` 与 `scripts/install_conda.sh`（含 `--cn-mirror`），所有发布二进制补齐 `--help` / `--version` 与参数报错校验。

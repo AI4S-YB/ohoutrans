@@ -2,6 +2,8 @@
 
 适用于已经用 `ohoutrans --ref` 组装出转录本、并希望进一步做**蛋白编码基因注释 / 蛋白 BUSCO** 的用户。脚本位于 `scripts/`：
 
+> 如果只需要零依赖的每基因最长转录本 + 最长 ORF（蛋白/CDS/GFF），ohoutrans 已默认内置纯 Rust ORF 阶段（`--orf`，见 [`docs/orf-prediction.md`](orf-prediction.md)）；本页是进一步把蛋白 BUSCO/注释质量拉高的可选后处理流程。
+
 - `scripts/polish_transcripts.py`：基于参考蛋白 `miniprot --trans` 比对，在**转录本核苷酸序列层**修复 1–2 bp 移码，并默认剪除短滞留内含子；
 - `scripts/rescue_cds.py`：对 ANNEVO 在（polish 后）转录本上输出的 GFF 做 CDS/ORF 边界救援，默认允许 partial ORF 并显式标注。
 
@@ -74,6 +76,8 @@ python3 scripts/rescue_cds.py \
 | RefAnno 2-way（救援 GFF + TD） | 92.4 | 89.6 |
 | RefAnno 3-way（救援 GFF + Tiberius + TD） | 91.9 | 89.5 |
 | miniprot 翻译上界（参考蛋白翻译，非可比默认输出） | 92.1 | 90.6 |
+| 内置 ORF 默认（跨 isoform 选优，未 polish；详见 `orf-prediction.md`） | 91.9 | 89.6 |
+| 内置 ORF 默认 + `--ref` 参考蛋白 polish | 92.4 | 90.5 |
 
 要点：
 
