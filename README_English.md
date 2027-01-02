@@ -126,7 +126,25 @@ Key takeaways:
 - **Cross-genus `--ref` is competitive and highly complementary to de novo**: cross-genus `C` is **89.5%** (`S` 86.1% matches de novo, `F` 3.9% is well below de novo's 7.6%; `D` 3.4% and `M` 6.6% are slightly above de novo's 2.0% / 6.3%), with protein `id95` **77.14%** and BAM-supported `id95` **89.45%** (cross-genus `C/D/F/M` integers are identical to the previous release under the new overlap filter).
 - **Complementarity and structure**: de novo and conspecific `--ref` complementarity improves further (50 unique to de novo, 164 unique to `--ref`, **union 1,554 / 96.3%**). Cross-genus `--ref` is also highly complementary to de novo (**154** unique complete in cross-genus `--ref`, **99** in de novo, **union 1,544 / 95.7%**). Conspecific exact reference-intron-chain share is **31.19%** (still above StringTie's 30.41%). Because longest sets now include filtered novel genes on all tiers, longest-set sizes are 23.4k–25.5k with N50 1,876–1,989 bp (natural sample length distribution). All four rows are cross-checked against both BUSCO JSON and `full_table.tsv`; mechanisms and ablations are in section 10 of [`docs/guided-benchmark.md`](docs/guided-benchmark.md).
 
-### 2.5 Resume and common pitfalls
+### 2.5 Downstream annotation: transcript polish + CDS boundary rescue (recommended defaults)
+
+> If you will run protein-coding annotation (e.g. ANNEVO) or protein BUSCO on ohoutrans transcripts, run the bundled post-processing scripts first. Raw outputs are preserved and every edit is auditable.
+
+- `scripts/polish_transcripts.py`: uses reference-protein `miniprot --trans` cs tags to repair 1-2 bp frameshift indels at the nucleotide level, and **by default removes retained short introns ≥20 bp** (`--no-remove-introns` disables; `--min-intron-len` tunes it).
+- `scripts/rescue_cds.py`: rescues CDS/orf boundaries in the ANNEVO GFF; **partial ORFs are allowed by default** (GFF CDS attributes `5_prime_partial` / `3_prime_partial`; `--no-allow-partial` keeps complete ATG..stop ORFs only) and a per-mRNA audit TSV is written.
+- Validation on conspecific/close own-ref + ohoutrans: protein BUSCO on brap rises from 88.0% (raw ANNEVO) to **92.6%** (default polish + rescue); chir from 83.6% to **89.6%**. Full commands, options, outputs and caveats: [`docs/transcript-polish.md`](docs/transcript-polish.md).
+
+```bash
+python3 scripts/polish_transcripts.py --transcripts longest.fa --ref-proteins ref.faa \
+  --miniprot miniprot --out-fasta polished.fa
+# run ANNEVO on polished.fa to get predictions.gff / proteins.faa
+python3 scripts/rescue_cds.py --fasta polished.fa --gff predictions.gff \
+  --proteins proteins.faa --out-gff rescued.gff3 --out-proteins rescued.faa
+```
+
+Caveats: `miniprot` 0.18 is the recommended external tool; G-token insertions choose a codon encoding the reference AA, so validate edits against reads for distant references/release use, and keep partial CDS flagged.
+
+### 2.6 Resume and common pitfalls
 
 - **Resume**: re-run the same command with the **same `--output`** (and **same `--scratch`** if you set one). Completed stages with `.ok` markers are skipped. `.ok` markers **do not check parameter changes** — use a fresh `--output` or remove stale checkpoints/intermediates when changing inputs or upstream settings (guided mode guards against mixing different `--ref`/`--gff`; recomputing rescue or local assembly reuses upstream placement and `bins/`).
 - **Prefer an explicit `--scratch` on a real disk**: by default intermediates go under `${TMPDIR:-/tmp}` in a hash-named directory. If `/tmp` is tmpfs (RAM-backed), tens of GB of intermediates can trigger OOM. When you pass `--scratch` explicitly, ohoutrans trusts it (no space pre-check or automatic fallback directory).
@@ -189,6 +207,7 @@ Do not combine regroup tuning flags with `--no-regroup` (ignored with a warning 
 
 ### Current mainline (main branch, v0.8.1)
 
+- **Downstream transcript polish and CDS boundary rescue scripts (recommended defaults)**: added `scripts/polish_transcripts.py` (reference-protein miniprot cs nucleotide-level 1-2 bp frameshift repair plus default removal of retained short introns >=20 bp) and `scripts/rescue_cds.py` (ANNEVO GFF boundary rescue, partial ORFs allowed and flagged by default). Conspecific-reference + ohoutrans protein BUSCO rises from 88.0% to **92.6%** on brap and from 83.6% to **89.6%** on chir versus raw ANNEVO; see [`docs/transcript-polish.md`](docs/transcript-polish.md).
 - **Project and output renaming**: binary, crates, and default output suffixes are now `ohoutrans` (`*.ohoutrans.fasta`, `*.ohoutrans.principal.fa`, replacing `.Trinity.*`). **Update hardcoded legacy paths** (v0.7.0 and earlier tagged binaries still write `.Trinity.*` names).
 - **One-command Conda setup and CLI self-checks**: added `environment.yml` and `scripts/install_conda.sh` (with `--cn-mirror`); all release binaries support `--help` / `--version` with strict flag validation.
 - **New non-Trinity reference-guided mode (`--ref`)**: supports genome+GFF3/GTF and reference transcript/CDS FASTA references; three placement channels (DNA locus-unique anchors, pure-Rust six-frame protein anchors, miniprot `cs` blocks) plus per-locus IRKE + unitig multi-isoform assembly on sample bases only. Produces a standard two-column `gene_trans_map`, runs `regroup` by default, and adds `gene_manifest.tsv` (`full`/`partial`/`missing`) and sidecars, with checkpoint resume and cross-reference guards.
