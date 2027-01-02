@@ -126,7 +126,25 @@ ohoutrans --seqType fq --left R1.fq.gz --right R2.fq.gz \
 - **跨属远缘参考 `--ref` 与无参互有胜负、互补更强**：跨属在 Stage 3c 宽松定位与 novel 并入下 `C` 为 **89.5%**（`S` 86.1% 与无参持平、`F` 3.9% 远低于无参 7.6%；`D` 3.4% 与 `M` 6.6% 略高于无参的 2.0% / 6.3%），蛋白 `id95` 达 **77.14%**、BAM 支撑 **89.45%**（本轮重叠过滤下跨属 `C/D/F/M` 整数与上版逐字不变）。
 - **互补性与结构口径**：无参与本种有参完整 BUSCO 互补进一步增强（无参独有 50 个、本种有参独有 164 个，**并集 1,554 / 96.3%**）；跨属有参与无参同样互补（跨属独有完整 **154 个**、无参独有 **99 个**，**并集 1,544 / 95.7%**）。本种精确内含子链占比 **31.19%**（仍高于 StringTie 30.41%）。最长集因默认纳入过滤后的 novel 基因，条数增至 23.4k–25.5k、N50 为 1,876–1,989 bp（原始 contig 长度分布所致，属真实样本序列）。四档经 BUSCO JSON 与 `full_table.tsv` 双重核对，机制与消融取舍见 [`docs/guided-benchmark.md`](docs/guided-benchmark.md) 第十节。
 
-### 5. 断点续跑与必避的坑
+### 5. 下游注释：转录本修复 + CDS 边界救援（推荐默认）
+
+> 如果你要把 ohoutrans 转录本进一步做蛋白编码注释（如 ANNEVO）或蛋白 BUSCO，建议先跑仓库自带后处理脚本；不改动原始输出，所有编辑都有审计表。
+
+- `scripts/polish_transcripts.py`：按参考蛋白 `miniprot --trans` 的 cs 在核苷酸层修复 1–2bp 移码，并**默认剪除 ≥20bp 的滞留短内含子**（`--no-remove-introns` 关闭；`--min-intron-len` 可调）；
+- `scripts/rescue_cds.py`：对 ANNEVO GFF 做 CDS 边界救援，**默认允许 partial ORF**（GFF 标 `5_prime_partial` / `3_prime_partial`；`--no-allow-partial` 只保留完整 ATG..stop ORF），并输出 per-mRNA 审计表；
+- 本种/近缘 own-ref + ohoutrans 的验证：brap 蛋白 BUSCO 由 ANNEVO 原始 88.0% →（polish + rescue 默认）**92.6%**；chir 83.6% → **89.6%**。完整命令、参数、产物与注意事项见 [`docs/transcript-polish.md`](docs/transcript-polish.md)。
+
+```bash
+python3 scripts/polish_transcripts.py --transcripts longest.fa --ref-proteins ref.faa \
+  --miniprot miniprot --out-fasta polished.fa
+# 在 polished.fa 上跑 ANNEVO 得到 predictions.gff / proteins.faa
+python3 scripts/rescue_cds.py --fasta polished.fa --gff predictions.gff \
+  --proteins proteins.faa --out-gff rescued.gff3 --out-proteins rescued.faa
+```
+
+注意：`miniprot` 为推荐外部工具（0.18）；G token 插入按参考蛋白 AA 选密码子补齐，远缘参考/正式发表前建议用 reads 复核编辑，并区分 partial CDS。
+
+### 6. 断点续跑与必避的坑
 
 - **断点续跑**：用**同一个 `--output`**（若指定过 `--scratch` 也用同一个）重跑同一命令，已完成的 `.ok` 阶段直接跳过。`.ok` **不核对参数是否改变**——换了输入或上游参数要换 `--output` 或先删掉旧断点/中间目录（有参切换 `--ref`/`--gff` 有防串保护；有参重算救援或局部组装会自动复用前置定位与 `bins/`）。
 - **`--scratch` 尽量显式给大硬盘目录**：默认在 `${TMPDIR:-/tmp}` 下按输出路径哈希建目录。如果 `/tmp` 是 tmpfs（内存盘），几十 GB 中间文件直接吃内存导致 OOM；显式指定 `--scratch` 后程序不再做空间预检也不自动换目录。
@@ -189,6 +207,7 @@ ohoutrans --seqType fq --left R1.fq.gz --right R2.fq.gz \
 
 ### 当前主线（main 分支，v0.8.1）
 
+- **下游转录本修复与 CDS 边界救援脚本（默认推荐）**：新增 `scripts/polish_transcripts.py`（按参考蛋白 `miniprot --trans` 在核酸层修复 1–2bp 移码，默认剪除 ≥20bp 滞留短内含子）与 `scripts/rescue_cds.py`（ANNEVO GFF 边界救援，默认允许并标注 partial ORF）。本种参考 + ohoutrans 蛋白 BUSCO：brap 88.0% → **92.6%**、chir 83.6% → **89.6%**（vs 原始 ANNEVO）；详见 [`docs/transcript-polish.md`](docs/transcript-polish.md)。
 - **项目与产物更名**：二进制、crate 与默认产物后缀统一为 `ohoutrans`（如 `*.ohoutrans.fasta` / `*.ohoutrans.principal.fa`，旧版 `.Trinity.*` 后缀已替换）。**老脚本若写死 `.Trinity.*` 路径需同步改**（v0.7.0 及更早 tag 编译出的二进制仍是旧后缀）。
 - **一键部署与 CLI 自检**：新增 `environment.yml` 与 `scripts/install_conda.sh`（含 `--cn-mirror`），所有发布二进制补齐 `--help` / `--version` 与参数报错校验。
 - **新增非 Trinity 路线的参考引导有参模式（`--ref`）**：支持基因组+GFF3/GTF 与参考转录本/CDS FASTA；三通道 contig 定位（DNA 唯一锚点、纯 Rust 6 帧蛋白锚点、miniprot `cs` 块）、IRKE + unitig 局部多异构体组装，序列 100% 样本碱基；兼容两列 `gene_trans_map` 与默认 `regroup`，附 `gene_manifest.tsv`（`full`/`partial`/`missing`）等侧车，支持断点续跑与换参考防串。
